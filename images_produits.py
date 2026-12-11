@@ -783,6 +783,7 @@ def moteurs_muets(bilan) -> bool:
 # serpapi.com/pricing). Pour l'épargner : résultats gardés 30 jours sur le disque, communs à toutes les pharmacies
 # (un même produit n'est cherché qu'une fois), et plafond mensuel GOOGLE_PLAFOND (réglage SERPAPI_PLAFOND).
 DOSSIER_GOOGLE = DONNEES / "cache_google"
+BEAUTE_GOOGLE = 60  # note minimale d'une photo Google pour arrêter la recherche là (fond blanc, nette, produit seul)
 GOOGLE_DUREE_CACHE = 30 * 24 * 3600
 _verrou_google = threading.Lock()
 
@@ -1774,6 +1775,43 @@ def _rechercher_visuels(code, nom="", requetes_extra=(), nombre=12, progression=
         compte["pages"] += len(nouvelles)
         resume(trouvees, bilan, titre)
         return trouvees
+
+    # --- 0. Google Images d'abord (si configuré) : ses images et les pages qui les montrent sont vérifiées ; si une
+    # photo belle et d'identité sûre en sort, la recherche s'arrête là (rapide). Sinon, recherche complète ci-dessous
+    # (les résultats Google, gardés en cache, y sont réutilisés sans nouvelle recherche).
+    if google_active() and not extras:  # « Affiner la recherche » (mots ajoutés) : recherche complète directement
+        etape("Google Images : recherche du code…")
+        try:
+            bruts_g = _images_google(code)
+            j.append(f"Étape 0 (Google Images) : {len(bruts_g)} images.")
+        except Exception as e:
+            bruts_g = []
+            j.append(f"Étape 0 (Google Images) indisponible ({_detail_erreur(e)}) : recherche complète.")
+        if bruts_g:
+            pages_g = examiner([r["url"] for r in bruts_g if r.get("url")][:10], "Étape 0 (Google Images)", nom_ref)
+            urls_g = {u for p in pages_g for u in p["images"][:4]}
+            etape("Google Images : comparaison des photos…")
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                f_pages = ex.submit(_candidats_de_pages, pages_g)
+                f_web = ex.submit(_candidats_web, bruts_g, code, nom_ref, urls_g)
+                de_pages_g, du_web_g = f_pages.result(), f_web.result()
+            photos_g = _classer(de_pages_g + du_web_g + ([image_base] if image_base else []))
+            sure = next((c for c in photos_g if c.get("niveau") in ("base", "fort", "moyen", "indice")), None)
+            if sure is not None and sure.get("beaute", 0) >= BEAUTE_GOOGLE:
+                sortie["photos"] = photos_g[:nombre]
+                sortie["verifies"] = [c for c in sortie["photos"] if c["verifie"]]
+                sortie["autres"] = [c for c in sortie["photos"] if not c["verifie"]]
+                sortie["nom"], sortie["marque"] = _nom_consensus(pages_g)
+                j.append(f"Étape 0 (Google Images) : {len(photos_g)} photos évaluées ; meilleure : {sure['site']} · "
+                         f"note {sure['beaute']}/100 · confiance « {sure['niveau']} ». Recherche arrêtée ici "
+                         "(« Affiner la recherche » lance la recherche complète).")
+                j.append(f"Durée : {time.time() - debut:.0f} s, {compte['pages']} pages examinées.")
+                del de_pages_g, du_web_g
+                rendre_memoire()
+                return sortie
+            j.append("Étape 0 (Google Images) : pas de photo à la fois belle et sûre ; recherche complète.")
+            pages += pages_g
+            del de_pages_g, du_web_g, photos_g
 
     # --- 1. le code
     req_texte = [code, f'"{code}"', f"code EAN {code}"]
