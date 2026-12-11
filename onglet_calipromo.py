@@ -1,0 +1,449 @@
+"""Onglet « Cali Promo écran » : visuel du groupement Calipharma (voir calipromo.py pour le dessin).
+
+Le visuel en cours (dates, titre, produits et leurs photos) est gardé par pharmacie dans « calipromo_ecran/ » (brouillon.json
+et une photo PNG par produit), et recopié dans la sauvegarde en ligne comme les autres données.
+
+Les champs du formulaire ont leur valeur de référence dans st.session_state.cp (et non seulement dans les widgets) :
+Streamlit oublie la valeur d'un widget qui n'est pas affiché pendant un passage (écran de mise en route, par exemple) ;
+il est alors simplement recréé depuis cp.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import secrets
+from datetime import date
+
+import streamlit as st
+from PIL import Image
+
+import calipromo as cpm
+import catalogue
+import habillage
+import images_produits as ip
+import pharmacie
+import sauvegarde
+
+ss = st.session_state
+SOUS_DOSSIER = "calipromo_ecran/"
+CHAMPS_TEXTE = ("cip", "nom", "sous", "marque", "prix", "ref", "remise", "pct", "desc")
+MAX_PROPOSITIONS = 8
+COTE_PHOTO = 1000
+
+
+# --------------------------------------------------------------------------- brouillon sur le disque
+def _dossier():
+    d = pharmacie.contexte().dossier / SOUS_DOSSIER
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _uid() -> str:
+    return secrets.token_hex(4)
+
+
+def _etat_vide() -> dict:
+    return {"debut": None, "fin": None, "titre": cpm.TITRE_DEFAUT, "mref": cpm.MENTION_PRIX_BARRE,
+            "produits": [dict(cpm.produit_vide(), uid=_uid())]}
+
+
+def _charger():
+    """Brouillon de la pharmacie connectée (ou visuel vide). Les photos sont lues à la demande (voir _photo_traitee)."""
+    f = _dossier() / "brouillon.json"
+    try:
+        e = json.loads(f.read_text(encoding="utf-8"))
+        e["produits"] = [dict(cpm.produit_vide(), **p) for p in e.get("produits", [])][:cpm.MAX_PRODUITS]
+        for p in e["produits"]:
+            p.setdefault("uid", _uid())
+        return e
+    except Exception:
+        return _etat_vide()
+
+
+def _signature(e) -> str:
+    return hashlib.sha1(json.dumps(e, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _enregistrer_brouillon():
+    """Écrit le brouillon s'il a changé depuis le dernier enregistrement (et programme sa sauvegarde en ligne)."""
+    sig = _signature(ss.cp)
+    if ss.get("cp_sig") == sig:
+        return
+    ss.cp_sig = sig
+    f = _dossier() / "brouillon.json"
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps(ss.cp, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(f)
+    sauvegarde.planifier(SOUS_DOSSIER + "brouillon.json")
+
+
+def _fichier_photo(uid):
+    return _dossier() / f"photo_{uid}.png"
+
+
+def _poser_photo(uid, img: Image.Image | None):
+    """Photo d'origine d'un produit (avant détourage), gardée sur le disque seulement (mémoire du serveur partagé) :
+    la session ne garde que la version prête à poser (voir _photo_traitee)."""
+    ss.cp_versions[uid] = ss.cp_versions.get(uid, 0) + 1
+    ss.cp_traitees.pop(uid, None)
+    f = _fichier_photo(uid)
+    if img is None:
+        f.unlink(missing_ok=True)
+        sauvegarde.supprimer(SOUS_DOSSIER + f.name)
+        return
+    img = img.convert("RGBA")
+    img.thumbnail((COTE_PHOTO, COTE_PHOTO))  # assez pour la plus grande case du visuel (environ 960 pixels)
+    img.save(f, "PNG")
+    sauvegarde.planifier(SOUS_DOSSIER + f.name)
+
+
+def _photo_traitee(p):
+    """Photo prête à poser sur le visuel : détourée (fond blanc retiré) ou simplement recadrée."""
+    uid = p["uid"]
+    cle = (ss.cp_versions.get(uid, 0), bool(p.get("detour")))
+    memo = ss.cp_traitees.get(uid)
+    if memo and memo[0] == cle:
+        return memo[1]
+    img = None
+    f = _fichier_photo(uid)
+    if f.exists():
+        try:
+            with Image.open(f) as brute:
+                brute = brute.convert("RGBA")
+                try:
+                    img = cpm.detourer(brute) if p.get("detour") else cpm.recadrer(brute)
+                except Exception:
+                    img = cpm.recadrer(brute)
+        except Exception:
+            img = None
+    ss.cp_traitees[uid] = (cle, img)
+    return img
+
+
+# --------------------------------------------------------------------------- état de la session
+def _initialiser():
+    if "cp" not in ss or ss.get("cp_pharmacie") != pharmacie.contexte().id:
+        ss.cp = _charger()
+        ss.cp_pharmacie = pharmacie.contexte().id
+        ss.cp_versions, ss.cp_traitees, ss.cp_props = {}, {}, {}
+        ss.cp_sig = _signature(ss.cp)
+        ss.cp_import_n = 0
+        ss.cp_chercher = None
+        ss.cp_msg = ""
+        _oublier_widgets()
+
+
+def _oublier_widgets():
+    """Les widgets seront recréés depuis ss.cp au prochain affichage."""
+    for cle in [k for k in ss.keys() if isinstance(k, str) and k.startswith("cpw_")]:
+        del ss[cle]
+
+
+def _cle(uid, champ):
+    return f"cpw_{uid}_{champ}"
+
+
+def _amorcer(cle, valeur):
+    """Valeur de départ d'un widget (seulement s'il n'existe pas encore dans la session)."""
+    if cle not in ss:
+        ss[cle] = valeur
+
+
+def _vers_date(v):
+    if isinstance(v, date):
+        return v
+    try:
+        return date.fromisoformat(v) if v else None
+    except Exception:
+        return None
+
+
+# --------------------------------------------------------------------------- actions
+def _ajouter():
+    if len(ss.cp["produits"]) < cpm.MAX_PRODUITS:
+        ss.cp["produits"].append(dict(cpm.produit_vide(), uid=_uid()))
+
+
+def _supprimer(uid):
+    ss.cp["produits"] = [p for p in ss.cp["produits"] if p["uid"] != uid]
+    _poser_photo(uid, None)
+    ss.cp_props.pop(uid, None)
+
+
+def _deplacer(i, sens):
+    ps = ss.cp["produits"]
+    j = i + sens
+    if 0 <= j < len(ps):
+        ps[i], ps[j] = ps[j], ps[i]
+
+
+def _charger_exemple():
+    for p in ss.cp["produits"]:
+        _poser_photo(p["uid"], None)
+    ex = cpm.EXEMPLE
+    ss.cp = {"debut": ex["debut"].isoformat(), "fin": ex["fin"].isoformat(), "titre": ex["titre"],
+             "mref": ex["mref"], "produits": []}
+    ss.cp_props = {}
+    for e in ex["produits"]:
+        p = dict(cpm.produit_vide(), **{k: v for k, v in e.items() if k != "photo"}, uid=_uid())
+        ss.cp["produits"].append(p)
+        _poser_photo(p["uid"], cpm.photo_exemple(e["photo"]))
+    _oublier_widgets()
+
+
+def _tout_effacer():
+    for p in ss.cp["produits"]:
+        _poser_photo(p["uid"], None)
+    garde = {k: ss.cp.get(k) for k in ("debut", "fin")}
+    ss.cp = dict(_etat_vide(), **garde)
+    ss.cp_props = {}
+    _oublier_widgets()
+
+
+def _demander_recherche(uid):
+    ss.cp_chercher = uid
+
+
+def _choisir_proposition(uid, i):
+    props = ss.cp_props.get(uid) or []
+    if i >= len(props):
+        return
+    try:
+        img = ip.obtenir_image(props[i])
+        _poser_photo(uid, ip.rogner_marges_blanches(img))
+        ss.cp_msg = "Photo choisie."
+    except Exception:
+        ss.cp_msg = "Téléchargement de cette photo impossible : en choisir une autre, ou importer la photo."
+
+
+def _nom_du_catalogue(code):
+    for c, nom, marque in catalogue.charger():
+        if c == code:
+            return catalogue.separer(nom, marque)
+    return None
+
+
+def _rechercher(p):
+    """Recherche de la photo par code CIP/EAN : catalogue de la pharmacie, bases produits, sites marchands et moteurs
+    d'images (le même moteur que l'onglet « Créer une affiche »). Remplit aussi le nom et la marque s'ils sont vides."""
+    uid = p["uid"]
+    code = ip.nettoyer_code(p.get("cip", ""))
+    if len(code) not in (8, 12, 13):
+        ss.cp_msg = "Code invalide : saisir un CIP13 ou un EAN de 13 chiffres."
+        return
+    with st.status("Recherche de la plus belle photo (bases produits, sites marchands, moteurs d'images)…",
+                   expanded=False) as statut:
+        connu = _nom_du_catalogue(code)
+        img_base, marque, detail, _journal = ip.rechercher(code)
+        if connu:
+            marque, detail = connu[0] or marque, connu[1] or detail
+        base = None
+        if img_base is not None:
+            try:
+                base = ip.candidat_base(img_base, img_base.info.get("source", ""), img_base.info.get("url", ""))
+            except Exception:
+                base = None
+        res = ip.rechercher_visuels(code, nom=catalogue.nom_complet(marque, detail), image_base=base,
+                                    progression=lambda t: statut.update(label=t))
+        statut.update(label="Recherche terminée", state="complete")
+    if not marque and not detail and res.get("nom"):
+        marque, detail = catalogue.separer(res["nom"], res.get("marque", ""))
+    if not p.get("nom") and (detail or marque):
+        p["nom"] = detail or marque
+        ss.pop(_cle(uid, "nom"), None)
+    if not p.get("marque") and marque:
+        p["marque"] = marque
+        ss.pop(_cle(uid, "marque"), None)
+    photos = res.get("photos") or []
+    ss.cp_props[uid] = [{k: v for k, v in ph.items() if not k.startswith("_")} for ph in photos[:MAX_PROPOSITIONS]]
+    meilleure = next((ph for ph in photos if ph.get("niveau") in ("base", "fort", "moyen", "indice")), None)
+    if meilleure is None and img_base is not None:
+        _poser_photo(uid, img_base)
+        ss.cp_msg = "Photo trouvée dans les bases produits."
+    elif meilleure is not None:
+        try:
+            _poser_photo(uid, ip.rogner_marges_blanches(ip.obtenir_image(meilleure)))
+            ss.cp_msg = "Photo trouvée. D'autres propositions sont affichées sous le produit."
+        except Exception:
+            ss.cp_msg = "Photo à choisir parmi les propositions."
+    elif photos:
+        ss.cp_msg = "Aucune photo sûre : choisir parmi les propositions, ou importer la photo."
+    else:
+        ss.cp_msg = "Aucune photo trouvée pour ce code : importer la photo."
+
+
+# --------------------------------------------------------------------------- affichage
+def _texte(p, champ, libelle, colonne=st, **options):
+    cle = _cle(p["uid"], champ)
+    _amorcer(cle, p.get(champ, ""))
+    p[champ] = colonne.text_input(libelle, key=cle, **options).strip()
+    return p[champ]
+
+
+def _carte_produit(i, p, n):
+    uid = p["uid"]
+    with st.container(border=True):
+        t, b1, b2, b3 = st.columns([6, 1, 1, 1], vertical_alignment="center")
+        t.markdown(f"**Produit {i + 1}**" + (f" · {p['nom']}" if p.get("nom") else ""))
+        b1.button("↑", key=f"cp_haut_{uid}", on_click=_deplacer, args=(i, -1), disabled=i == 0,
+                  help="Monter", use_container_width=True)
+        b2.button("↓", key=f"cp_bas_{uid}", on_click=_deplacer, args=(i, 1), disabled=i == n - 1,
+                  help="Descendre", use_container_width=True)
+        b3.button("✕", key=f"cp_sup_{uid}", on_click=_supprimer, args=(uid,), help="Retirer ce produit",
+                  use_container_width=True)
+
+        c1, c2 = st.columns([3, 2], vertical_alignment="bottom")
+        _texte(p, "cip", "Code CIP / EAN", c1, placeholder="3400930000000")
+        c2.button("Chercher la photo", key=f"cp_cher_{uid}", icon=":material/search:", on_click=_demander_recherche,
+                  args=(uid,), disabled=not p.get("cip"), use_container_width=True)
+        if ss.cp_chercher == uid:
+            ss.cp_chercher = None
+            _rechercher(p)
+            st.rerun()
+
+        photo = _photo_traitee(p)
+        m1, m2 = st.columns([1, 3], vertical_alignment="center")
+        if photo is not None:
+            fond = Image.new("RGBA", photo.size, (215, 16, 22, 255))
+            fond.alpha_composite(photo)
+            m1.image(fond.convert("RGB"), use_container_width=True)
+        else:
+            m1.caption("Pas encore de photo")
+        with m2:
+            fichier = st.file_uploader("Importer une photo", type=["png", "jpg", "jpeg", "webp"],
+                                       key=f"cp_import_{uid}_{ss.cp_import_n}", label_visibility="collapsed")
+            if fichier is not None:
+                try:
+                    _poser_photo(uid, ip.image_depuis_octets(fichier.getvalue()))
+                except Exception:
+                    ss.cp_msg = "Image illisible."
+                ss.cp_import_n += 1
+                st.rerun()
+            cle = _cle(uid, "detour")
+            _amorcer(cle, bool(p.get("detour", True)))
+            p["detour"] = st.checkbox("Retirer le fond blanc de la photo", key=cle)
+        props = ss.cp_props.get(uid)
+        if props:
+            with st.expander(f"Autres photos proposées ({len(props)})"):
+                cols = st.columns(4)
+                for j, ph in enumerate(props):
+                    with cols[j % 4]:
+                        m = ph.get("miniature")
+                        if m is not None:
+                            st.image(m, use_container_width=True)
+                        st.button("Choisir", key=f"cp_choix_{uid}_{j}", on_click=_choisir_proposition, args=(uid, j),
+                                  use_container_width=True)
+
+        _texte(p, "nom", "Nom du produit")
+        a, b = st.columns(2)
+        _texte(p, "sous", "Précision (forme, contenance)", a)
+        _texte(p, "marque", "Marque", b)
+
+        cle = _cle(uid, "mode")
+        _amorcer(cle, p.get("mode", "prix"))
+        p["mode"] = st.radio("Type d'offre", list(cpm.MODES), format_func=cpm.MODES.get, key=cle, horizontal=True)
+        a, b = st.columns(2)
+        if p["mode"] == "prix":
+            _texte(p, "prix", "Prix promo (€)", a, placeholder="5,95")
+            _texte(p, "ref", "Prix barré (€), facultatif", b, placeholder="8,85")
+            if p.get("prix") and not cpm.montant(p["prix"]):
+                st.warning("Prix illisible : écrire par exemple 5,95.")
+        elif p["mode"] == "remise":
+            _texte(p, "remise", "Remise (€)", a, placeholder="1")
+        else:
+            _texte(p, "pct", "Remise (%)", a, placeholder="20")
+
+        cle = _cle(uid, "show_desc")
+        _amorcer(cle, bool(p.get("show_desc")))
+        p["show_desc"] = st.checkbox("Afficher un descriptif", key=cle)
+        if p["show_desc"]:
+            cle = _cle(uid, "desc")
+            _amorcer(cle, p.get("desc", ""))
+            p["desc"] = st.text_area("Descriptif", key=cle, height=110)
+            st.caption("Pour un médicament, sans descriptif : nom, forme, contenance et prix suffisent.")
+
+
+def afficher():
+    _initialiser()
+    cp = ss.cp
+    if ss.cp_msg:
+        st.toast(ss.cp_msg)
+        ss.cp_msg = ""
+    gauche, droite = st.columns([3, 2], gap="large")
+    with gauche:
+        st.caption("Visuel CALI PROMO du groupement Calipharma pour les écrans (800 × 1500 mm) : la trame, le cadre et le "
+                   "logo sont fixes ; il reste à choisir les dates et de 1 à 6 produits. La photo se trouve à partir du "
+                   "code CIP. Le visuel en cours est gardé d'une visite à l'autre.")
+        with st.container(border=True):
+            habillage.titre_etape(1, "Opération", fait=bool(cp.get("debut") and cp.get("fin")))
+            d1, d2 = st.columns(2)
+            _amorcer("cpw_debut", _vers_date(cp.get("debut")))
+            _amorcer("cpw_fin", _vers_date(cp.get("fin")))
+            debut = d1.date_input("Du", key="cpw_debut", format="DD/MM/YYYY")
+            fin = d2.date_input("Au", key="cpw_fin", format="DD/MM/YYYY")
+            cp["debut"] = debut.isoformat() if isinstance(debut, date) else None
+            cp["fin"] = fin.isoformat() if isinstance(fin, date) else None
+            if debut and fin and fin < debut:
+                st.warning("La date de fin est avant la date de début.")
+            _amorcer("cpw_titre", cp.get("titre", ""))
+            cp["titre"] = st.text_input("Titre", key="cpw_titre")
+            _amorcer("cpw_mref", cp.get("mref", ""))
+            cp["mref"] = st.text_input("Mention du prix barré (bas du visuel)", key="cpw_mref")
+            st.caption("Le prix barré doit être le prix le plus bas pratiqué dans la pharmacie au cours des 30 jours "
+                       "précédant l'offre.")
+
+        habillage.titre_etape(2, f"Produits ({len(cp['produits'])} sur {cpm.MAX_PRODUITS})",
+                              fait=bool(cp["produits"]))
+        n = len(cp["produits"])
+        for i, p in enumerate(list(cp["produits"])):
+            _carte_produit(i, p, n)
+        r1, r2, r3 = st.columns(3)
+        r1.button("Ajouter un produit", icon=":material/add:", on_click=_ajouter, type="primary",
+                  disabled=n >= cpm.MAX_PRODUITS, use_container_width=True)
+        r2.button("Charger l'exemple de novembre", on_click=_charger_exemple, use_container_width=True)
+        r3.button("Tout effacer", on_click=_tout_effacer, use_container_width=True,
+                  help="Retirer tous les produits (les dates sont gardées)")
+
+    _enregistrer_brouillon()
+
+    # aperçu toujours visible pendant la saisie (colonne collée en haut de l'écran), réduit à la hauteur de la fenêtre
+    st.html("<style>[data-testid='stColumn']:has(.st-key-cp_apercu){position:sticky;top:3.75rem;align-self:flex-start}"
+            ".st-key-cp_apercu [data-testid='stImage'] img{max-height:calc(100vh - 13rem);width:auto!important;"
+            "margin:0 auto;display:block}</style>")
+    with droite, st.container(key="cp_apercu"):
+        operation = {"debut": _vers_date(cp.get("debut")), "fin": _vers_date(cp.get("fin")),
+                     "titre": cp.get("titre", ""), "mref": cp.get("mref", "")}
+        produits = cp["produits"]
+        photos = [_photo_traitee(p) for p in produits]
+        cle_rendu = (ss.cp_sig, tuple(id(ph) for ph in photos))
+        if ss.get("cp_rendu", (None,))[0] != cle_rendu:  # dessin refait seulement si le visuel a changé
+            ss.cp_rendu = (cle_rendu, cpm.rendu(operation, produits, photos).resize((750, 1406), Image.LANCZOS))
+        apercu = ss.cp_rendu[1]
+        st.image(apercu, use_container_width=True)
+        manque = []
+        if not (operation["debut"] and operation["fin"]):
+            manque.append("les dates de l'opération")
+        if any(not p.get("nom") for p in produits):
+            manque.append("le nom de chaque produit")
+        if manque:
+            st.caption("À compléter : " + ", ".join(manque) + ".")
+
+        def fabriquer_png():  # image en pleine taille refaite au clic (elle n'est pas gardée en mémoire)
+            return cpm.png(cpm.rendu(operation, produits, photos))
+
+        def fabriquer_pdf():
+            return cpm.pdf(cpm.rendu(operation, produits, photos))
+
+        for libelle, fabrique, ext, mime, typ in (("Télécharger l'image (PNG)", fabriquer_png, "png", "image/png",
+                                                  "primary"),
+                                                 ("Télécharger en PDF (800 × 1500 mm)", fabriquer_pdf, "pdf",
+                                                  "application/pdf", "secondary")):
+            nom = cpm.nom_fichier(operation["debut"], ext)
+            try:
+                st.download_button(libelle, fabrique, nom, mime, key=f"cp_tel_{ext}", type=typ,
+                                   icon=":material/download:", use_container_width=True, on_click="ignore")
+            except Exception:  # version de Streamlit sans téléchargement différé
+                st.download_button(libelle, fabrique(), nom, mime, key=f"cp_tel_{ext}", type=typ,
+                                   icon=":material/download:", use_container_width=True)
+        st.caption("Image en 2000 × 3750 pixels ; PDF au format 800 × 1500 mm. Polices provisoires en attendant celles "
+                   "du graphiste.")

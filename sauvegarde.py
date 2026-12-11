@@ -5,7 +5,8 @@ Si le réglage HF_TOKEN (secret ou variable d'environnement) est défini, l'outi
 « dataset » du compte Hugging Face (créé tout seul), puis les récupère au démarrage suivant.
 Sont sauvegardés : catalogue_appris.csv, catalogue.csv, style.json, preferences.json, types_affiche.json, logo_pharmacie.png,
 le dossier marques/ (logos de marques), le dossier historique/ (affiches des 3 derniers mois) et le dossier fidelite/
-(affiches « carte de fidélité », historique séparé).
+(affiches « carte de fidélité », historique séparé),
+et le dossier calipromo_ecran/ (visuel « Cali Promo écran » en cours et ses photos).
 Mode plusieurs pharmacies (voir pharmacie.py) : chaque pharmacie a son propre dossier « pharmacies/<identifiant>/ » dans le dépôt,
 récupéré à sa première connexion ; la pharmacie d'origine (« racine ») garde les chemins d'avant.
 Variables facultatives : AFFICHES_DEPOT = « identifiant/nom-du-depot » pour choisir un autre dépôt, ou AFFICHES_NOM_DEPOT = « nom-du-depot »
@@ -23,7 +24,8 @@ FICHIERS = ("catalogue_appris.csv", "catalogue.csv", "style.json", pharmacie.FIC
 PREFIXE_HISTORIQUE = "historique/"
 PREFIXE_MARQUES = "marques/"  # logos de marques de la pharmacie (voir marques.py)
 PREFIXE_FIDELITE = "fidelite/"  # affiches « carte de fidélité » (voir historique_fidelite.py)
-PREFIXES_DOSSIERS = (PREFIXE_HISTORIQUE, PREFIXE_MARQUES, PREFIXE_FIDELITE)
+PREFIXE_CALIPROMO = "calipromo_ecran/"  # visuel « Cali Promo écran » en cours (voir onglet_calipromo.py)
+PREFIXES_DOSSIERS = (PREFIXE_HISTORIQUE, PREFIXE_MARQUES, PREFIXE_FIDELITE, PREFIXE_CALIPROMO)
 DELAI_ENVOI = 6.0  # secondes : regroupe les modifications rapprochées en un seul envoi
 DELAI_ENVOI_MULTI = 30.0  # plusieurs pharmacies : un envoi commun toutes les 30 s au plus (Hugging Face limite le nombre d'envois par heure ; limite non publiée)
 statut = {"restaures": [], "erreur": ""}

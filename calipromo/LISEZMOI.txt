@@ -1,0 +1,3 @@
+Polices provisoires en attendant celles du graphiste (Zacbel X, Morganite) :
+Poppins SemiBold et League Gothic, licence SIL Open Font License 1.1 (https://openfontlicense.org), sous-ensemble latin.
+Fond, cadre et logo : trame CALIPROMO format écran du groupement Calipharma.

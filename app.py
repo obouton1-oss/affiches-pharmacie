@@ -31,6 +31,7 @@ import logos_marques
 import marques
 import memoire
 import mise_en_route
+import onglet_calipromo as onglet_calipromo_module
 import planche
 import promos
 import reimpression
@@ -146,15 +147,17 @@ elif st.session_state.pop("retour_ecran_nouveau_type", False):
 
 ONGLET_CREER, ONGLET_HISTORIQUE, ONGLET_PAGE = "Créer une affiche", "Historique", "Page A4 regroupée"
 ONGLET_FIDELITE, ONGLET_PHARMACIE = "Cartes de fidélité", "Ma pharmacie"
-_noms_onglets = [ONGLET_CREER, ONGLET_HISTORIQUE, ONGLET_PAGE, ONGLET_FIDELITE] + ([ONGLET_PHARMACIE] if MULTI else [])
+ONGLET_CALIPROMO = "Cali Promo écran"
+_noms_onglets = ([ONGLET_CREER, ONGLET_HISTORIQUE, ONGLET_PAGE, ONGLET_FIDELITE, ONGLET_CALIPROMO]
+                 + ([ONGLET_PHARMACIE] if MULTI else []))
 try:  # versions récentes de Streamlit : l'onglet affiché peut être changé par l'application
     _onglets = st.tabs(_noms_onglets, key="onglet", on_change="rerun")
     ONGLETS_PILOTABLES = True
 except TypeError:
     _onglets = st.tabs(_noms_onglets)
     ONGLETS_PILOTABLES = False
-onglet_creer, onglet_hist, onglet_page, onglet_fidelite = _onglets[:4]
-onglet_pharmacie = _onglets[4] if MULTI else None
+onglet_creer, onglet_hist, onglet_page, onglet_fidelite, onglet_calipromo = _onglets[:5]
+onglet_pharmacie = _onglets[5] if MULTI else None
 
 recherche_produit = components.declare_component(
     "recherche_produit", path=str(Path(__file__).parent / "composant_recherche"))
@@ -2572,6 +2575,13 @@ else:
                     st.toast("Affiche fidélité enregistrée.")
                 st.button("Enregistrer sans télécharger", icon=":material/save:", use_container_width=True,
                           on_click=fid_enregistrer, args=(fid_p, style_fid, logo_imprime, apercu_fid))
+
+
+# ----------------------------------------------------------------------------
+# Onglet « Cali Promo écran » : visuel du groupement Calipharma pour les écrans (voir onglet_calipromo.py)
+# ----------------------------------------------------------------------------
+with onglet_calipromo:
+    onglet_calipromo_module.afficher()
 
 
 # ----------------------------------------------------------------------------
