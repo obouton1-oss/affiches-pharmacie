@@ -43,7 +43,7 @@ def _uid() -> str:
 
 
 def _etat_vide() -> dict:
-    return {"debut": None, "fin": None, "titre": cpm.TITRE_DEFAUT, "mref": cpm.MENTION_PRIX_BARRE,
+    return {"format": cpm.FORMAT_ECRAN, "debut": None, "fin": None, "titre": cpm.TITRE_DEFAUT, "mref": cpm.MENTION_PRIX_BARRE,
             "produits": [dict(cpm.produit_vide(), uid=_uid())]}
 
 
@@ -181,7 +181,7 @@ def _charger_exemple():
     for p in ss.cp["produits"]:
         _poser_photo(p["uid"], None)
     ex = cpm.EXEMPLE
-    ss.cp = {"debut": ex["debut"].isoformat(), "fin": ex["fin"].isoformat(), "titre": ex["titre"],
+    ss.cp = {"format": ss.cp.get("format", cpm.FORMAT_ECRAN), "debut": ex["debut"].isoformat(), "fin": ex["fin"].isoformat(), "titre": ex["titre"],
              "mref": ex["mref"], "produits": []}
     ss.cp_props = {}
     for e in ex["produits"]:
@@ -194,7 +194,7 @@ def _charger_exemple():
 def _tout_effacer():
     for p in ss.cp["produits"]:
         _poser_photo(p["uid"], None)
-    garde = {k: ss.cp.get(k) for k in ("debut", "fin")}
+    garde = {k: ss.cp.get(k) for k in ("format", "debut", "fin")}
     ss.cp = dict(_etat_vide(), **garde)
     ss.cp_props = {}
     _oublier_widgets()
@@ -371,9 +371,13 @@ def afficher():
         ss.cp_msg = ""
     gauche, droite = st.columns([3, 2], gap="large")
     with gauche:
-        st.caption("Visuel CALI PROMO du groupement Calipharma pour les écrans (800 × 1500 mm) : la trame, le cadre et le "
-                   "logo sont fixes ; il reste à choisir les dates et de 1 à 6 produits. La photo se trouve à partir du "
-                   "code CIP. Le visuel en cours est gardé d'une visite à l'autre.")
+        st.caption("Visuels CALI PROMO du groupement Calipharma : format écran (800 × 1500 mm, 1 à 6 produits) ou "
+                   "produit seul (rayon et réseaux sociaux). La trame, le cadre et le logo sont fixes ; la photo se "
+                   "trouve à partir du code CIP. Le visuel en cours est gardé d'une visite à l'autre.")
+        _amorcer("cpw_format", cp.get("format", cpm.FORMAT_ECRAN))
+        cp["format"] = st.radio("Format", list(cpm.FORMATS), format_func=cpm.FORMATS.get, key="cpw_format",
+                                horizontal=True)
+        seul = cp["format"] == cpm.FORMAT_PRODUIT
         with st.container(border=True):
             habillage.titre_etape(1, "Opération", fait=bool(cp.get("debut") and cp.get("fin")))
             d1, d2 = st.columns(2)
@@ -392,14 +396,21 @@ def afficher():
             st.caption("Le prix barré doit être le prix le plus bas pratiqué dans la pharmacie au cours des 30 jours "
                        "précédant l'offre.")
 
-        habillage.titre_etape(2, f"Produits ({len(cp['produits'])} sur {cpm.MAX_PRODUITS})",
-                              fait=bool(cp["produits"]))
+        if seul and not cp["produits"]:
+            _ajouter()
         n = len(cp["produits"])
-        for i, p in enumerate(list(cp["produits"])):
+        if seul:
+            habillage.titre_etape(2, "Produit", fait=bool(cp["produits"][0].get("nom")))
+            if n > 1:
+                st.caption(f"Visuel « produit seul » : un seul produit, le premier de la liste (la flèche ↓ passe au "
+                           f"suivant). Les {n} produits restent gardés pour le format écran.")
+        else:
+            habillage.titre_etape(2, f"Produits ({n} sur {cpm.MAX_PRODUITS})", fait=bool(cp["produits"]))
+        for i, p in enumerate(list(cp["produits"])[:1] if seul else list(cp["produits"])):
             _carte_produit(i, p, n)
         r1, r2, r3 = st.columns(3)
         r1.button("Ajouter un produit", icon=":material/add:", on_click=_ajouter, type="primary",
-                  disabled=n >= cpm.MAX_PRODUITS, use_container_width=True)
+                  disabled=n >= cpm.MAX_PRODUITS or seul, use_container_width=True)
         r2.button("Charger l'exemple de novembre", on_click=_charger_exemple, use_container_width=True)
         r3.button("Tout effacer", on_click=_tout_effacer, use_container_width=True,
                   help="Retirer tous les produits (les dates sont gardées)")
@@ -415,35 +426,48 @@ def afficher():
                      "titre": cp.get("titre", ""), "mref": cp.get("mref", "")}
         produits = cp["produits"]
         photos = [_photo_traitee(p) for p in produits]
+        format_ = cp.get("format", cpm.FORMAT_ECRAN)
+        seul = format_ == cpm.FORMAT_PRODUIT
+
+        def dessiner():
+            if seul:
+                return cpm.rendu_produit(operation, produits[0] if produits else cpm.produit_vide(),
+                                         photos[0] if photos else None)
+            return cpm.rendu(operation, produits, photos)
+
         cle_rendu = (ss.cp_sig, tuple(id(ph) for ph in photos))
         if ss.get("cp_rendu", (None,))[0] != cle_rendu:  # dessin refait seulement si le visuel a changé
-            ss.cp_rendu = (cle_rendu, cpm.rendu(operation, produits, photos).resize((750, 1406), Image.LANCZOS))
+            img = dessiner()
+            ss.cp_rendu = (cle_rendu, img.resize((800, 1000) if seul else (750, 1406), Image.LANCZOS))
         apercu = ss.cp_rendu[1]
         st.image(apercu, use_container_width=True)
         manque = []
         if not (operation["debut"] and operation["fin"]):
             manque.append("les dates de l'opération")
-        if any(not p.get("nom") for p in produits):
+        if any(not p.get("nom") for p in (produits[:1] if seul else produits)):
             manque.append("le nom de chaque produit")
         if manque:
             st.caption("À compléter : " + ", ".join(manque) + ".")
 
         def fabriquer_png():  # image en pleine taille refaite au clic (elle n'est pas gardée en mémoire)
-            return cpm.png(cpm.rendu(operation, produits, photos))
+            return cpm.png(dessiner())
 
         def fabriquer_pdf():
-            return cpm.pdf(cpm.rendu(operation, produits, photos))
+            return cpm.pdf(dessiner(), format_)
+
+        nom_produit = produits[0].get("nom", "") if produits else ""
+        taille_pdf = "800 × 1500 mm" if not seul else f"{cpm.LARGEUR_MM_P} × {cpm.HAUTEUR_MM_P} mm"
 
         for libelle, fabrique, ext, mime, typ in (("Télécharger l'image (PNG)", fabriquer_png, "png", "image/png",
                                                   "primary"),
-                                                 ("Télécharger en PDF (800 × 1500 mm)", fabriquer_pdf, "pdf",
+                                                 (f"Télécharger en PDF ({taille_pdf})", fabriquer_pdf, "pdf",
                                                   "application/pdf", "secondary")):
-            nom = cpm.nom_fichier(operation["debut"], ext)
+            nom = cpm.nom_fichier(operation["debut"], ext, format_, nom_produit)
             try:
                 st.download_button(libelle, fabrique, nom, mime, key=f"cp_tel_{ext}", type=typ,
                                    icon=":material/download:", use_container_width=True, on_click="ignore")
             except Exception:  # version de Streamlit sans téléchargement différé
                 st.download_button(libelle, fabrique(), nom, mime, key=f"cp_tel_{ext}", type=typ,
                                    icon=":material/download:", use_container_width=True)
-        st.caption("Image en 2000 × 3750 pixels ; PDF au format 800 × 1500 mm. Polices provisoires en attendant celles "
-                   "du graphiste.")
+        st.caption(("Image en 2160 × 2700 pixels (double de 1080 × 1350)" if seul else "Image en 2000 × 3750 pixels")
+                   + f" ; PDF au format {taille_pdf}. Polices provisoires en attendant celles du graphiste.")

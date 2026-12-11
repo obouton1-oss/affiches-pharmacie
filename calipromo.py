@@ -13,6 +13,7 @@ from __future__ import annotations
 import io
 import math
 import re
+import unicodedata
 from datetime import date
 from functools import lru_cache
 from pathlib import Path
@@ -32,7 +33,14 @@ MOIS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août
         "décembre"]
 TITRE_DEFAUT = "CALI PROMO"
 MENTION_PRIX_BARRE = "*Prix le plus bas pratiqué au cours des 30 jours précédant l'offre"
-MODES = {"prix": "Prix promo", "remise": "Remise en €", "pct": "Remise en %"}
+MODES = {"prix": "Prix promo", "remise": "Remise en €", "pct": "Remise en %", "mot": "Mot « PROMO »"}
+MOT_PROMO = "PROMO"
+# Formats : « écran » (800 × 1500 mm, 1 à 6 produits) et « produit seul » (visuel 4:5 des publications et du rayon,
+# 1080 × 1350 en double résolution, un seul produit, comme les visuels Facebook CALIPROMO)
+FORMAT_ECRAN, FORMAT_PRODUIT = "ecran", "produit"
+FORMATS = {FORMAT_ECRAN: "Écran 800 × 1500 mm (1 à 6 produits)", FORMAT_PRODUIT: "Produit seul (1080 × 1350, rayon et réseaux)"}
+WP, HP = 2160, 2700
+LARGEUR_MM_P, HAUTEUR_MM_P = 200, 250
 
 _FICHIERS_POLICES = {400: POLICES / "Poppins-Regular.ttf", 600: DOSSIER / "Poppins-SemiBold.ttf",
                      700: POLICES / "Poppins-Bold.ttf", "cond": DOSSIER / "LeagueGothic-Regular.ttf"}
@@ -316,7 +324,12 @@ def _textes(img, p, tx, ty, tw, bas, k):
 
 def _offre(img, p, z, k, centre_v):
     x, y, w, h = z
-    if p.get("mode", "prix") == "prix":
+    if p.get("mode") == "mot":
+        hp = min(215 * k, h * 0.6)
+        hp = min(hp, w / max(1, _cond_largeur(MOT_PROMO, 1)))
+        top = y + (h - hp) / 2 if centre_v else y + 30 * k
+        _cond_ecrire(img, x, top + hp, MOT_PROMO, hp, WHITE)
+    elif p.get("mode", "prix") == "prix":
         hp = 215 * k
         bw = _largeur_bloc(hp, p)
         if bw > w:
@@ -447,14 +460,91 @@ def rendu(operation: dict, produits: list[dict], photos: list) -> Image.Image:
     return img.convert("RGB")
 
 
+@lru_cache(maxsize=1)
+def _fond_produit() -> Image.Image:
+    return Image.open(DOSSIER / "fond_produit.jpg").convert("RGBA").resize((WP, HP), Image.LANCZOS)
+
+
+def rendu_produit(operation: dict, p: dict, photo) -> Image.Image:
+    """Visuel « produit seul » (2160 × 2700) : en-tête dates + CALI PROMO, nom, précision, descriptif, marque,
+    grande offre en bas à gauche (mot PROMO, prix ou pastille) et photo en bas à droite."""
+    img = _fond_produit().copy()
+    d = ImageDraw.Draw(img)
+    droite = 1244
+    dt = textes_dates(operation.get("debut"), operation.get("fin"))
+    if dt:
+        s = 112
+        while max(_seg_largeur(dt["l1"], 700, s), _seg_largeur(dt["l2"], 700, s)) > 940 and s > 56:
+            s -= 2
+        _seg_ecrire(d, dt["l1"], 700, s, droite - _seg_largeur(dt["l1"], 700, s), 364, WHITE)
+        _seg_ecrire(d, dt["l2"], 700, s, droite - _seg_largeur(dt["l2"], 700, s), 466, WHITE)
+    titre = (operation.get("titre") or "").strip()
+    if titre:
+        s = _ajuster(titre, 700, 150, 1000, 0.4)
+        _ecrire(d, droite - 12 - _largeur(titre, 700, s), 640, titre, 700, s, YEL)
+    tx, tw = 304, 1180
+    y = 840
+    nom = (p.get("nom") or "").strip()
+    if nom:
+        s = _ajuster(nom, 700, 72, 1600, 0.6)
+        for ligne in _couper(nom, 700, s, 1600)[:2]:
+            y += s * 1.1
+            _ecrire(d, tx, y, ligne, 700, s, WHITE)
+    sous = (p.get("sous") or "").strip()
+    if sous:
+        s = _ajuster(sous, 600, 52, 1600, 0.6)
+        y += s * 1.2
+        _ecrire(d, tx, y, sous, 600, s, WHITE)
+    desc = (p.get("desc") or "").strip() if p.get("show_desc") else ""
+    if desc:
+        s = 46
+        while True:
+            lignes = _couper(desc, 400, s, tw)
+            if len(lignes) <= 7 or s <= 34:
+                break
+            s -= 1
+        lignes = lignes[:8]
+        y += 70
+        for ligne in lignes:
+            y += s * 1.35
+            _ecrire(d, tx, y, ligne, 400, s, WHITE)
+    marque = (p.get("marque") or "").strip().upper()
+    y += 120 if (desc or sous or nom) else 0
+    if marque:
+        s = _ajuster(marque, 700, 70, 1600, 0.6)
+        _ecrire(d, tx, y, marque, 700, s, WHITE)
+    # photo en bas à droite, sous les textes
+    haut_photo = max(1400, y + 90)
+    _photo(img, photo, (1120, haut_photo, 840, max(300, 2440 - haut_photo)))
+    # offre en bas à gauche
+    mode = p.get("mode", "prix")
+    if mode == "mot":
+        h = 370
+        _cond_ecrire(img, tx, 2450, MOT_PROMO, h, WHITE)
+    elif mode == "prix" and montant(p.get("prix")):
+        h = 370
+        bw = _largeur_bloc(h, p)
+        if bw > 800:
+            h *= 800 / bw
+        _dessiner_bloc(img, tx, 2450 - h, h, p)
+    elif mode in ("remise", "pct"):
+        _pastille(img, tx + 260, 2210, 250, p)
+    d = ImageDraw.Draw(img)
+    mref = (operation.get("mref") or "").strip()
+    if mref and mode == "prix" and montant(p.get("ref")):
+        _ecrire(d, tx, 2525, mref, 400, 30, WHITE)
+    return img.convert("RGB")
+
+
 def png(img: Image.Image) -> bytes:
     b = io.BytesIO()
     img.save(b, "PNG", optimize=True)
     return b.getvalue()
 
 
-def pdf(img: Image.Image) -> bytes:
-    """PDF d'une page de 800 × 1500 mm, l'image en pleine page (qualité JPEG élevée)."""
+def pdf(img: Image.Image, format_=FORMAT_ECRAN) -> bytes:
+    """PDF d'une page (800 × 1500 mm pour l'écran, 200 × 250 mm pour le produit seul), l'image en pleine page."""
+    lmm, hmm = (LARGEUR_MM, HAUTEUR_MM) if format_ == FORMAT_ECRAN else (LARGEUR_MM_P, HAUTEUR_MM_P)
     from reportlab.lib.units import mm
     from reportlab.lib.utils import ImageReader
     from reportlab.pdfgen import canvas
@@ -462,13 +552,17 @@ def pdf(img: Image.Image) -> bytes:
     img.save(j, "JPEG", quality=92)
     j.seek(0)
     b = io.BytesIO()
-    c = canvas.Canvas(b, pagesize=(LARGEUR_MM * mm, HAUTEUR_MM * mm))
-    c.setTitle("Cali Promo – écran")
-    c.drawImage(ImageReader(j), 0, 0, LARGEUR_MM * mm, HAUTEUR_MM * mm)
+    c = canvas.Canvas(b, pagesize=(lmm * mm, hmm * mm))
+    c.setTitle("Cali Promo")
+    c.drawImage(ImageReader(j), 0, 0, lmm * mm, hmm * mm)
     c.showPage()
     c.save()
     return b.getvalue()
 
 
-def nom_fichier(debut, extension: str) -> str:
-    return f"Calipromo-ecran-{debut.isoformat() if debut else 'visuel'}.{extension}"
+def nom_fichier(debut, extension: str, format_=FORMAT_ECRAN, produit: str = "") -> str:
+    if format_ == FORMAT_ECRAN:
+        return f"Calipromo-ecran-{debut.isoformat() if debut else 'visuel'}.{extension}"
+    court = re.sub(r"[^A-Za-z0-9]+", "-", unicodedata.normalize("NFD", produit or "produit").encode("ascii", "ignore")
+                   .decode()).strip("-")[:40] or "produit"
+    return f"Calipromo-{court}-{debut.isoformat() if debut else 'visuel'}.{extension}"
