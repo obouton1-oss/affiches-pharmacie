@@ -777,9 +777,105 @@ def moteurs_muets(bilan) -> bool:
     return bool(faites) and all(b["resultats"] == 0 for b in faites) and any(b["echecs"] for b in faites)
 
 
+# --------------------------------------------------------------------------- Google Images (SerpApi, facultatif)
+# Si le réglage SERPAPI_KEY (secret) est défini, la 1re requête d'images (en pratique le code CIP/EAN seul) est aussi
+# envoyée à Google Images par SerpApi. Offre gratuite : 250 recherches par mois (vérifié le 11/12/2026 sur
+# serpapi.com/pricing). Pour l'épargner : résultats gardés 30 jours sur le disque, communs à toutes les pharmacies
+# (un même produit n'est cherché qu'une fois), et plafond mensuel GOOGLE_PLAFOND (réglage SERPAPI_PLAFOND).
+DOSSIER_GOOGLE = DONNEES / "cache_google"
+GOOGLE_DUREE_CACHE = 30 * 24 * 3600
+_verrou_google = threading.Lock()
+
+
+def google_active() -> bool:
+    from chemins import reglage
+    return bool(reglage("SERPAPI_KEY"))
+
+
+def _google_plafond() -> int:
+    from chemins import reglage
+    try:
+        return int(reglage("SERPAPI_PLAFOND", "240"))
+    except ValueError:
+        return 240
+
+
+def _google_compteur(ajout: int = 0) -> int:
+    """Recherches Google envoyées ce mois-ci par cette application (compteur sur le disque)."""
+    mois = time.strftime("%Y-%m")
+    f = DOSSIER_GOOGLE / "compteur.json"
+    with _verrou_google:
+        try:
+            c = json.loads(f.read_text(encoding="utf-8"))
+        except Exception:
+            c = {}
+        n = int(c.get(mois, 0)) + ajout
+        if ajout:
+            DOSSIER_GOOGLE.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps({mois: n}), encoding="utf-8")
+        return n
+
+
+def _images_google(requete):
+    """Recherche Google Images par SerpApi (résultats au format de _images_bing). Lève une erreur si indisponible."""
+    from chemins import reglage
+    import hashlib
+    cle = reglage("SERPAPI_KEY")
+    if not cle:
+        raise ValueError("réglage SERPAPI_KEY absent")
+    fichier = DOSSIER_GOOGLE / (hashlib.sha1(requete.strip().lower().encode("utf-8")).hexdigest() + ".json")
+    try:
+        if time.time() - fichier.stat().st_mtime < GOOGLE_DUREE_CACHE:
+            return json.loads(fichier.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    if _google_compteur() >= _google_plafond():
+        raise ValueError("quota mensuel de recherches Google atteint")
+    r = requests.get("https://serpapi.com/search.json", timeout=(5, 25),
+                     params={"engine": "google_images", "q": requete, "gl": "fr", "hl": "fr", "api_key": cle})
+    _google_compteur(1)
+    if r.status_code != 200:
+        raise ValueError(f"SerpApi HTTP {r.status_code}")
+    data = r.json()
+    if data.get("error") and not data.get("images_results"):
+        raise ValueError(str(data["error"])[:120])
+    res = [{"title": x.get("title", ""), "image": x.get("original"), "thumbnail": x.get("thumbnail", ""),
+            "url": x.get("link", ""), "width": x.get("original_width"), "height": x.get("original_height"),
+            "moteur": "google"} for x in (data.get("images_results") or [])[:30] if x.get("original")]
+    try:
+        DOSSIER_GOOGLE.mkdir(parents=True, exist_ok=True)
+        fichier.write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+    return res
+
+
 def images_web(requetes, bilan=None):
-    """Résultats bruts d'une recherche d'images (sans doublon). Retourne (résultats, erreurs)."""
+    """Résultats bruts d'une recherche d'images (sans doublon). Retourne (résultats, erreurs).
+    Google Images (SerpApi), s'il est configuré, est interrogé pour la 1re requête seulement, en même temps que les
+    autres moteurs ; ses résultats passent en premier."""
+    requetes = [r for r in requetes if r and r.strip()]
+    f_google = None
+    ex_google = None
+    if requetes and google_active():
+        ex_google = ThreadPoolExecutor(max_workers=1)
+        f_google = ex_google.submit(_images_google, requetes[0])
     lots, erreurs = _recherches("images", requetes, bilan=bilan, region="fr-fr", max_results=25)
+    if f_google is not None:
+        source = "Google Images"
+        if bilan is not None:
+            bilan.setdefault(source, {"resultats": 0, "echecs": 0, "recherches": 0})
+            bilan[source]["recherches"] += 1
+        try:
+            res_google = f_google.result()
+            lots = [res_google] + lots
+            if bilan is not None:
+                bilan[source]["resultats"] += len(res_google)
+        except Exception as e:
+            erreurs.append(f"{source} {_detail_erreur(e)}")
+            if bilan is not None:
+                bilan[source]["echecs"] += 1
+        ex_google.shutdown(wait=False)
     vus, bruts = set(), []
     for lot in lots:
         for r in lot:

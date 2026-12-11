@@ -8,3 +8,4 @@ historique/
 .streamlit/secrets.toml
 marques/
 fidelite/
+cache_google/
