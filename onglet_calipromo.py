@@ -18,6 +18,7 @@ import secrets
 from datetime import date
 
 import streamlit as st
+import streamlit.components.v1 as components
 from PIL import Image
 
 import calipromo as cpm
@@ -29,6 +30,10 @@ import pharmacie
 import sauvegarde
 
 ss = st.session_state
+# Même aperçu modifiable que « Créer une affiche » (composant_editeur), en mode simple : déplacer et agrandir
+editeur = components.declare_component("editeur_cali", path=str(cpm.ICI / "composant_editeur"))
+MAX_HISTORIQUE = 40
+NOMS_ELEMENTS = {"photo": "Photo", "offre": "Prix / offre", "textes": "Textes", "dates": "Dates", "titre": "Titre"}
 SOUS_DOSSIER = "calipromo_ecran/"
 CHAMPS_TEXTE = ("cip", "nom", "sous", "marque", "prix", "ref", "remise", "pct", "desc")
 MAX_PROPOSITIONS = 8
@@ -207,6 +212,9 @@ def _initialiser():
         ss.cp_chercher = None
         ss.cp_msg = ""
         _oublier_widgets()
+    for cle, defaut in (("cp_actif", None), ("cp_hist", []), ("cp_redo", []), ("cp_ev_traites", []), ("cp_cadres", {})):
+        if cle not in ss:
+            ss[cle] = defaut
 
 
 def _oublier_widgets():
@@ -443,6 +451,110 @@ def _carte_produit(i, p, n):
             st.caption("Pour un médicament, sans descriptif : nom, forme, contenance et prix suffisent.")
 
 
+# --------------------------------------------------------------------------- retouches sur l'aperçu
+def _ajust() -> dict:
+    """Ajustements (déplacement, taille) du format en cours : {élément: [dx, dy, s]}."""
+    tous = ss.cp.setdefault("ajust", {})
+    if not isinstance(tous, dict):
+        tous = ss.cp["ajust"] = {}
+    fmt = ss.cp.get("format", cpm.FORMAT_ECRAN)
+    if not isinstance(tous.get(fmt), dict):
+        tous[fmt] = {}
+    return tous[fmt]
+
+
+def _memoriser_ajust():
+    ss.cp_hist = (ss.cp_hist + [json.dumps(ss.cp.get("ajust", {}))])[-MAX_HISTORIQUE:]
+    ss.cp_redo = []
+
+
+def _tout_replacer():
+    _memoriser_ajust()
+    ss.cp.setdefault("ajust", {})[ss.cp.get("format", cpm.FORMAT_ECRAN)] = {}
+    ss.cp_actif = None
+
+
+def _un_geste(e, mesurer):
+    """Applique un geste envoyé par l'aperçu. mesurer(ajust) : cadres des éléments avec ces ajustements."""
+    action = e.get("action")
+    if action == "deselect":
+        ss.cp_actif = None
+        return
+    if action in ("annuler", "retablir"):
+        pile, autre = (ss.cp_hist, ss.cp_redo) if action == "annuler" else (ss.cp_redo, ss.cp_hist)
+        if pile:
+            autre.append(json.dumps(ss.cp.get("ajust", {})))
+            ss.cp["ajust"] = json.loads(pile.pop())
+        return
+    el = e.get("el")
+    if not isinstance(el, str) or el not in ss.cp_cadres:
+        return
+    aj = _ajust()
+    if e.get("clic"):
+        ss.cp_actif = el
+        return
+    ss.cp_actif = el
+    if action == "reinit":
+        if el in aj:
+            _memoriser_ajust()
+            aj.pop(el, None)
+        return
+    v = list(aj.get(el) or [0.0, 0.0, 1.0])
+    if action == "taille":
+        ds = float(e.get("facteur") or 1)
+    elif action is None:
+        ds = float(e.get("ds") or 1)
+        v[0] += float(e.get("ddx") or 0)
+        v[1] += float(e.get("ddy") or 0)
+    else:
+        return
+    _memoriser_ajust()
+    if abs(ds - 1) > 0.001:
+        ancien = ss.cp_cadres.get(el)
+        v[2] = min(4.0, max(0.25, v[2] * ds))
+        aj[el] = v
+        nouveau = mesurer(aj).get(el)
+        if ancien and nouveau:  # agrandi autour de son centre, comme sur l'aperçu
+            v[0] += (ancien[0] + ancien[2] - nouveau[0] - nouveau[2]) / 2
+            v[1] += (ancien[1] + ancien[3] - nouveau[1] - nouveau[3]) / 2
+    aj[el] = [round(x, 4) for x in v]
+
+
+def _gestes(mesurer):
+    """Gestes reçus de l'aperçu depuis le passage précédent (un lot, renvoyé tant qu'il n'est pas confirmé)."""
+    ev = ss.get("cp_editeur")
+    if not isinstance(ev, dict) or ev.get("ts") is None or ev.get("ts") == ss.get("cp_dernier_ev"):
+        return
+    ss.cp_dernier_ev = ev["ts"]
+    for e in (ev.get("lot") or [])[:20]:
+        if not isinstance(e, dict) or e.get("id") is None or e["id"] in ss.cp_ev_traites:
+            continue
+        ss.cp_ev_traites = (ss.cp_ev_traites + [e["id"]])[-40:]
+        try:
+            _un_geste(e, mesurer)
+        except (TypeError, ValueError, KeyError):
+            pass
+
+
+def _noms_elements(cadres, produits):
+    noms = {}
+    par_uid = {p.get("uid"): (i, p) for i, p in enumerate(produits)}
+    for cle in cadres:
+        uid, _, quoi = cle.rpartition(":")
+        nom = NOMS_ELEMENTS.get(quoi, quoi)
+        if uid in par_uid:
+            i, p = par_uid[uid]
+            nom += f" — {(p.get('nom') or '').strip() or f'produit {i + 1}'}"
+        noms[cle] = nom
+    return noms
+
+
+def _data_url(img) -> str:
+    tampon = io.BytesIO()
+    img.convert("RGB").save(tampon, format="JPEG", quality=90)
+    return "data:image/jpeg;base64," + base64.b64encode(tampon.getvalue()).decode("ascii")
+
+
 def afficher():
     _initialiser()
     cp = ss.cp
@@ -499,8 +611,7 @@ def afficher():
 
     # aperçu toujours visible pendant la saisie (colonne collée en haut de l'écran), réduit à la hauteur de la fenêtre
     st.html("<style>[data-testid='stColumn']:has(.st-key-cp_apercu){position:sticky;top:3.75rem;align-self:flex-start}"
-            ".st-key-cp_apercu [data-testid='stImage'] img{max-height:calc(100vh - 13rem);width:auto!important;"
-            "margin:0 auto;display:block}</style>")
+            "</style>")
     with droite, st.container(key="cp_apercu"):
         operation = {"debut": _vers_date(cp.get("debut")), "fin": _vers_date(cp.get("fin")),
                      "titre": cp.get("titre", ""), "mref": cp.get("mref", "")}
@@ -509,18 +620,39 @@ def afficher():
         format_ = cp.get("format", cpm.FORMAT_ECRAN)
         seul = format_ == cpm.FORMAT_PRODUIT
 
-        def dessiner():
+        def dessiner(ajust=None, cadres=None):
+            ajust = _ajust() if ajust is None else ajust
             if seul:
                 return cpm.rendu_produit(operation, produits[0] if produits else cpm.produit_vide(),
-                                         photos[0] if photos else None)
-            return cpm.rendu(operation, produits, photos)
+                                         photos[0] if photos else None, ajust, cadres)
+            return cpm.rendu(operation, produits, photos, ajust, cadres)
 
+        def mesurer(ajust):
+            cadres = {}
+            dessiner(ajust, cadres)
+            return cadres
+
+        _gestes(mesurer)
+        _enregistrer_brouillon()  # les gestes ont pu changer la mise en page
         cle_rendu = (ss.cp_sig, tuple(id(ph) for ph in photos))
         if ss.get("cp_rendu", (None,))[0] != cle_rendu:  # dessin refait seulement si le visuel a changé
-            img = dessiner()
-            ss.cp_rendu = (cle_rendu, img.resize((800, 1000) if seul else (750, 1406), Image.LANCZOS))
-        apercu = ss.cp_rendu[1]
-        st.image(apercu, use_container_width=True)
+            cadres = {}
+            img = dessiner(cadres=cadres)
+            ss.cp_cadres = cadres
+            ss.cp_rendu = (cle_rendu, _data_url(img.resize((800, 1000) if seul else (750, 1406), Image.LANCZOS)))
+        cadres = ss.cp_cadres
+        actif = ss.cp_actif if ss.cp_actif in cadres else None
+        editeur(image=ss.cp_rendu[1], cadres=cadres, noms=_noms_elements(cadres, produits),
+                ratio=(cpm.HP / cpm.WP) if seul else (cpm.H / cpm.W), actif=actif,
+                outils={k: {"titre": n, "taille": True, "actions": ["reinit"]}
+                        for k, n in _noms_elements(cadres, produits).items()},
+                simple=True, polices=[], police_affiche="", themes=[], couleurs=[], formes={}, cadres_texte={},
+                accroches={}, accroche_forme="aucune", plein=False, annuler=bool(ss.cp_hist),
+                retablir=bool(ss.cp_redo), traites=list(ss.cp_ev_traites)[-20:], reserve=230,
+                key="cp_editeur", default=None)
+        if _ajust():
+            st.button("Remettre toute la mise en page d'origine", icon=":material/restart_alt:",
+                      on_click=_tout_replacer, use_container_width=True)
         manque = []
         if not (operation["debut"] and operation["fin"]):
             manque.append("les dates de l'opération")

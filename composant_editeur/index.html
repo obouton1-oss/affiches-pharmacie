@@ -400,6 +400,11 @@ function construireBarre(){
   if(!o){
     puce.className = "neutre"; puce.innerHTML = ico("curseur", 14) + "Affiche";
     zt.innerHTML = '<div id="indice">Cliquez sur un élément pour le modifier</div>';
+    if(args.simple){  // aperçu sans ajouts ni réglages de style (onglet Cali Promo) : déplacer et agrandir seulement
+      $("indice").textContent = "Cliquez sur un élément pour le déplacer ou changer sa taille";
+      hauteur(); construire();
+      return;
+    }
     const ajout = (type, icone, lib) => bouton(ico(icone, 15) + lib, "Ajouter un " + lib.toLowerCase() + " sur l'affiche",
                                                () => envoyer({action:"ajouter", type}), "ajout");
     for(const [t, i, l] of [["texte","texte","Texte"],["prix","euro","Prix"],["forme","forme","Forme"]]){

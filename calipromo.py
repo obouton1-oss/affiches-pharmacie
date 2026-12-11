@@ -19,7 +19,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 ICI = Path(__file__).parent
 DOSSIER = ICI / "calipromo"
@@ -380,18 +380,22 @@ def _offre(img, p, z, k, centre_v):
         _pastille(img, x + w / 2, y + h / 2 if centre_v else y + r + 60 * k, r, p)
 
 
-def _case_demi(img, p, photo, x0, y0, w, h, plafond=1.45):
+def _case_demi(el, cle, p, photo, x0, y0, w, h, plafond=1.45):
     k = min(plafond, w / 880, h / 1000)
-    _photo(img, photo, (x0, y0, w * 0.56, h * 0.52))
-    _offre(img, p, (x0 + w * 0.6, y0, w * 0.4 + 30, h * 0.5), k, False)
-    _textes(img, p, x0, y0 + h * 0.58, w, y0 + h - 8 * k, k)
+    el.dessiner(cle + "photo", lambda img, dx, dy, sc: _photo(img, photo, _zone((x0, y0, w * 0.56, h * 0.52), dx, dy, sc)))
+    el.dessiner(cle + "offre", lambda img, dx, dy, sc: _offre(
+        img, p, _zone((x0 + w * 0.6, y0, w * 0.4 + 30, h * 0.5), dx, dy, sc), k * sc, False))
+    el.dessiner(cle + "textes", lambda img, dx, dy, sc: _textes(
+        img, p, x0 + dx, y0 + h * 0.58 + dy, w * sc, y0 + h * 0.58 + dy + (h * 0.42 - 8 * k) * sc, k * sc))
 
 
-def _case_ligne(img, p, photo, x0, y0, w, h):
+def _case_ligne(el, cle, p, photo, x0, y0, w, h):
     k = max(0.8, min(1.1, h / 520, w / 1700))
-    _photo(img, photo, (x0, y0, w * 0.32, h))
-    _textes(img, p, x0 + w * 0.35, y0 + h * 0.08, w * 0.4, y0 + h * 0.94, k)
-    _offre(img, p, (x0 + w * 0.78, y0, w * 0.22 + 30, h), k, True)
+    el.dessiner(cle + "photo", lambda img, dx, dy, sc: _photo(img, photo, _zone((x0, y0, w * 0.32, h), dx, dy, sc)))
+    el.dessiner(cle + "textes", lambda img, dx, dy, sc: _textes(
+        img, p, x0 + w * 0.35 + dx, y0 + h * 0.08 + dy, w * 0.4 * sc, y0 + h * 0.08 + dy + h * 0.86 * sc, k * sc))
+    el.dessiner(cle + "offre", lambda img, dx, dy, sc: _offre(
+        img, p, _zone((x0 + w * 0.78, y0, w * 0.22 + 30, h), dx, dy, sc), k * sc, True))
 
 
 def plan(n: int) -> list[dict]:
@@ -450,40 +454,98 @@ def _seg_ecrire(d, segs, poids, s, x, y, couleur):
     return x
 
 
+# --------------------------------------------------------------------------- éléments déplaçables
+class _Elements:
+    """Ajustements faits sur l'aperçu (déplacement, taille) et cadres des éléments dessinés.
+
+    ajust : {clé: [dx, dy, s]} (dx, dy en fraction de la largeur / hauteur du visuel, s facteur de taille, appliqué
+    à partir du coin haut gauche de l'élément). cadres (rempli si fourni) : {clé: [x0, y0, x1, y1]} en fractions,
+    mesurés sur ce qui a vraiment été dessiné."""
+
+    def __init__(self, img, ajust=None, cadres=None):
+        self.img, self.ajust, self.cadres = img, ajust or {}, cadres
+        self._reduit = None
+
+    def a(self, cle):
+        v = self.ajust.get(cle) or (0, 0, 1)
+        try:
+            dx, dy, sc = float(v[0]), float(v[1]), float(v[2])
+        except (TypeError, ValueError, IndexError):
+            return 0.0, 0.0, 1.0
+        return dx * self.img.width, dy * self.img.height, min(4.0, max(0.25, sc))
+
+    def _reduire(self):
+        return self.img.resize((self.img.width // 4, self.img.height // 4), Image.NEAREST)
+
+    def dessiner(self, cle, dessin):
+        """dessin(img, dx, dy, s) dessine l'élément ; son cadre est relevé par différence avec l'image d'avant."""
+        if self.cadres is None:
+            dessin(self.img, *self.a(cle))
+            return
+        if self._reduit is None:
+            self._reduit = self._reduire()  # comparaison en quart de taille : rapide, précise à quelques pixels près
+        avant = self._reduit
+        dessin(self.img, *self.a(cle))
+        self._reduit = self._reduire()
+        boite = ImageChops.difference(avant, self._reduit).getbbox(alpha_only=False)
+        if boite:
+            boite = [max(0, boite[0] * 4 - 4), max(0, boite[1] * 4 - 4), min(self.img.width, boite[2] * 4 + 4),
+                     min(self.img.height, boite[3] * 4 + 4)]
+            w, h = self.img.size
+            self.cadres[cle] = [boite[0] / w, boite[1] / h, boite[2] / w, boite[3] / h]
+
+
+def _zone(z, dx, dy, sc):
+    return (z[0] + dx, z[1] + dy, z[2] * sc, z[3] * sc)
+
+
 # --------------------------------------------------------------------------- rendu
 @lru_cache(maxsize=1)
 def _fond() -> Image.Image:
     return Image.open(DOSSIER / "fond.jpg").convert("RGBA").resize((W, H), Image.LANCZOS)
 
 
-def rendu(operation: dict, produits: list[dict], photos: list) -> Image.Image:
-    """operation : debut, fin (date), titre, mref ; produits : dicts (voir produit_vide) ; photos : image RGBA
-    détourée ou None, dans le même ordre. Retourne l'image RGB 2000 × 3750."""
-    img = _fond().copy()
-    d = ImageDraw.Draw(img)
-    droite = 1100
+def _entete(el, operation, droite, b1, b2, s0, wmax, smin, bt, st, dt_titre):
+    """Dates (deux lignes alignées à droite) et titre, déplaçables."""
     dt = textes_dates(operation.get("debut"), operation.get("fin"))
     if dt:
-        s = 100
-        while max(_seg_largeur(dt["l1"], 700, s), _seg_largeur(dt["l2"], 700, s)) > 960 and s > 50:
-            s -= 2
-        _seg_ecrire(d, dt["l1"], 700, s, droite - _seg_largeur(dt["l1"], 700, s), 250, WHITE)
-        _seg_ecrire(d, dt["l2"], 700, s, droite - _seg_largeur(dt["l2"], 700, s), 350, WHITE)
+        def dates(img, dx, dy, sc):
+            d = ImageDraw.Draw(img)
+            s = s0
+            while max(_seg_largeur(dt["l1"], 700, s), _seg_largeur(dt["l2"], 700, s)) > wmax and s > smin:
+                s -= 2
+            s *= sc
+            for segs, b in ((dt["l1"], b1), (dt["l2"], b1 + (b2 - b1) * sc)):
+                _seg_ecrire(d, segs, 700, s, droite + dx - _seg_largeur(segs, 700, s), b + dy, WHITE)
+        el.dessiner("dates", dates)
     titre = (operation.get("titre") or "").strip()
     if titre:
-        s = _ajuster(titre, 700, 160, 1000, 0.4)
-        _ecrire(d, droite - _largeur(titre, 700, s), 505, titre, 700, s, YEL)
+        def tit(img, dx, dy, sc):
+            s = _ajuster(titre, 700, st, 1000, 0.4) * sc
+            _ecrire(ImageDraw.Draw(img), droite - dt_titre + dx - _largeur(titre, 700, s), bt + dy, titre, 700, s, YEL)
+        el.dessiner("titre", tit)
+    return dt
+
+
+def rendu(operation: dict, produits: list[dict], photos: list, ajust=None, cadres=None) -> Image.Image:
+    """operation : debut, fin (date), titre, mref ; produits : dicts (voir produit_vide) ; photos : image RGBA
+    détourée ou None, dans le même ordre. ajust / cadres : voir _Elements (clés « dates », « titre » et
+    « <uid>:photo|offre|textes »). Retourne l'image RGB 2000 × 3750."""
+    img = _fond().copy()
+    el = _Elements(img, ajust, cadres)
+    dt = _entete(el, operation, 1100, 250, 350, 100, 960, 50, 505, 160, 0)
     produits = list(produits)[:MAX_PRODUITS]
     photos = list(photos) + [None] * (len(produits) - len(photos))
     if produits:
         for c in plan(len(produits)):
             p, ph = produits[c["i"]], photos[c["i"]]
+            cle = f"{p.get('uid', c['i'])}:"
             if c["t"] == "demi":
-                _case_demi(img, p, ph, c["x"], c["y"], c["w"], c["h"])
+                _case_demi(el, cle, p, ph, c["x"], c["y"], c["w"], c["h"])
             elif c["t"] == "grand":
-                _case_demi(img, p, ph, c["x"], c["y"], c["w"], c["h"], 1.8)
+                _case_demi(el, cle, p, ph, c["x"], c["y"], c["w"], c["h"], 1.8)
             else:
-                _case_ligne(img, p, ph, c["x"], c["y"], c["w"], c["h"])
+                _case_ligne(el, cle, p, ph, c["x"], c["y"], c["w"], c["h"])
     d = ImageDraw.Draw(img)
     fs = 28
     fin_mention = ". Dans la limite des stocks disponibles. Visuels non contractuels."
@@ -504,74 +566,74 @@ def _fond_produit() -> Image.Image:
     return Image.open(DOSSIER / "fond_produit.jpg").convert("RGBA").resize((WP, HP), Image.LANCZOS)
 
 
-def rendu_produit(operation: dict, p: dict, photo) -> Image.Image:
-    """Visuel « produit seul » (2160 × 2700) : en-tête dates + CALI PROMO, nom, précision, descriptif, marque,
-    grande offre en bas à gauche (mot PROMO, prix ou pastille) et photo en bas à droite."""
-    img = _fond_produit().copy()
-    d = ImageDraw.Draw(img)
-    droite = 1244
-    dt = textes_dates(operation.get("debut"), operation.get("fin"))
-    if dt:
-        s = 112
-        while max(_seg_largeur(dt["l1"], 700, s), _seg_largeur(dt["l2"], 700, s)) > 940 and s > 56:
-            s -= 2
-        _seg_ecrire(d, dt["l1"], 700, s, droite - _seg_largeur(dt["l1"], 700, s), 364, WHITE)
-        _seg_ecrire(d, dt["l2"], 700, s, droite - _seg_largeur(dt["l2"], 700, s), 466, WHITE)
-    titre = (operation.get("titre") or "").strip()
-    if titre:
-        s = _ajuster(titre, 700, 150, 1000, 0.4)
-        _ecrire(d, droite - 12 - _largeur(titre, 700, s), 640, titre, 700, s, YEL)
-    tx, tw = 304, 1180
-    y = 840
+def _textes_produit(img, p, tx, y, sc):
+    """Nom, précision, descriptif et marque du visuel « produit seul » ; retourne la ligne de base de la marque
+    (img None : mesure seulement)."""
+    d = ImageDraw.Draw(img) if img is not None else None
+    ecrire = (lambda *a: _ecrire(d, *a)) if d else (lambda *a: None)
+    tw, large = 1180 * sc, 1600 * sc
     nom = (p.get("nom") or "").strip()
     if nom:
-        s = _ajuster(nom, 700, 72, 1600, 0.6)
-        for ligne in _couper(nom, 700, s, 1600)[:2]:
+        s = _ajuster(nom, 700, 72 * sc, large, 0.6)
+        for ligne in _couper(nom, 700, s, large)[:2]:
             y += s * 1.1
-            _ecrire(d, tx, y, ligne, 700, s, WHITE)
+            ecrire(tx, y, ligne, 700, s, WHITE)
     sous = (p.get("sous") or "").strip()
     if sous:
-        s = _ajuster(sous, 600, 52, 1600, 0.6)
+        s = _ajuster(sous, 600, 52 * sc, large, 0.6)
         y += s * 1.2
-        _ecrire(d, tx, y, sous, 600, s, WHITE)
+        ecrire(tx, y, sous, 600, s, WHITE)
     desc = (p.get("desc") or "").strip() if p.get("show_desc") else ""
     if desc:
-        s = 46
+        s = 46 * sc
         while True:
             lignes = _couper(desc, 400, s, tw)
-            if len(lignes) <= 7 or s <= 34:
+            if len(lignes) <= 7 or s <= 34 * sc:
                 break
-            s -= 1
-        lignes = lignes[:8]
-        y += 70
-        for ligne in lignes:
+            s -= sc
+        y += 70 * sc
+        for ligne in lignes[:8]:
             y += s * 1.35
-            _ecrire(d, tx, y, ligne, 400, s, WHITE)
+            ecrire(tx, y, ligne, 400, s, WHITE)
     marque = (p.get("marque") or "").strip().upper()
-    y += 120 if (desc or sous or nom) else 0
+    y += 120 * sc if (desc or sous or nom) else 0
     if marque:
-        s = _ajuster(marque, 700, 70, 1600, 0.6)
-        _ecrire(d, tx, y, marque, 700, s, WHITE)
-    # photo en bas à droite, sous les textes
-    haut_photo = max(1400, y + 90)
-    _photo(img, photo, (1120, haut_photo, 840, max(300, 2440 - haut_photo)))
+        s = _ajuster(marque, 700, 70 * sc, large, 0.6)
+        ecrire(tx, y, marque, 700, s, WHITE)
+    return y
+
+
+def rendu_produit(operation: dict, p: dict, photo, ajust=None, cadres=None) -> Image.Image:
+    """Visuel « produit seul » (2160 × 2700) : en-tête dates + CALI PROMO, nom, précision, descriptif, marque,
+    grande offre en bas à gauche (mot PROMO, prix ou pastille) et photo en bas à droite. ajust / cadres : voir
+    _Elements (clés « dates », « titre », « textes », « photo », « offre »)."""
+    img = _fond_produit().copy()
+    el = _Elements(img, ajust, cadres)
+    _entete(el, operation, 1244, 364, 466, 112, 940, 56, 640, 150, 12)
+    tx = 304
+    el.dessiner("textes", lambda im, dx, dy, sc: _textes_produit(im, p, tx + dx, 840 + dy, sc))
+    # photo en bas à droite, sous les textes (place calculée sans les ajustements, pour qu'elle ne bouge pas avec eux)
+    haut_photo = max(1400, _textes_produit(None, p, tx, 840, 1) + 90)
+    el.dessiner("photo", lambda im, dx, dy, sc: _photo(
+        im, photo, _zone((1120, haut_photo, 840, max(300, 2440 - haut_photo)), dx, dy, sc)))
     # offre en bas à gauche
     mode = p.get("mode", "prix")
-    if mode == "mot":
-        h = 370
-        _cond_ecrire(img, tx, 2450, MOT_PROMO, h, WHITE)
-    elif mode == "prix" and montant(p.get("prix")):
-        h = 370
-        bw = _largeur_bloc(h, p)
-        if bw > 800:
-            h *= 800 / bw
-        _dessiner_bloc(img, tx, 2450 - h, h, p)
-    elif mode in ("remise", "pct"):
-        _pastille(img, tx + 260, 2210, 250, p)
-    d = ImageDraw.Draw(img)
+
+    def offre(im, dx, dy, sc):
+        if mode == "mot":
+            _cond_ecrire(im, tx + dx, 2080 + dy + 370 * sc, MOT_PROMO, 370 * sc, WHITE)
+        elif mode == "prix" and montant(p.get("prix")):
+            h = 370
+            bw = _largeur_bloc(h, p)
+            if bw > 800:
+                h *= 800 / bw
+            _dessiner_bloc(im, tx + dx, 2450 - h + dy, h * sc, p)
+        elif mode in ("remise", "pct"):
+            _pastille(im, tx + 10 + dx + 250 * sc, 1960 + dy + 250 * sc, 250 * sc, p)
+    el.dessiner("offre", offre)
     mref = (operation.get("mref") or "").strip()
     if mref and mode == "prix" and montant(p.get("ref")):
-        _ecrire(d, tx, 2525, mref, 400, 30, WHITE)
+        _ecrire(ImageDraw.Draw(img), tx, 2525, mref, 400, 30, WHITE)
     return img.convert("RGB")
 
 
