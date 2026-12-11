@@ -147,8 +147,8 @@ elif st.session_state.pop("retour_ecran_nouveau_type", False):
 
 ONGLET_CREER, ONGLET_HISTORIQUE, ONGLET_PAGE = "Créer une affiche", "Historique", "Page A4 regroupée"
 ONGLET_FIDELITE, ONGLET_PHARMACIE = "Cartes de fidélité", "Ma pharmacie"
-ONGLET_CALIPROMO = "Cali Promo écran"
-_noms_onglets = ([ONGLET_CREER, ONGLET_HISTORIQUE, ONGLET_PAGE, ONGLET_FIDELITE, ONGLET_CALIPROMO]
+ONGLET_CALIPROMO, ONGLET_CALIPRODUIT = "Cali Promo écran", "Cali Promo produit seul"
+_noms_onglets = ([ONGLET_CREER, ONGLET_HISTORIQUE, ONGLET_PAGE, ONGLET_FIDELITE, ONGLET_CALIPROMO, ONGLET_CALIPRODUIT]
                  + ([ONGLET_PHARMACIE] if MULTI else []))
 try:  # versions récentes de Streamlit : l'onglet affiché peut être changé par l'application
     _onglets = st.tabs(_noms_onglets, key="onglet", on_change="rerun")
@@ -156,8 +156,8 @@ try:  # versions récentes de Streamlit : l'onglet affiché peut être changé p
 except TypeError:
     _onglets = st.tabs(_noms_onglets)
     ONGLETS_PILOTABLES = False
-onglet_creer, onglet_hist, onglet_page, onglet_fidelite, onglet_calipromo = _onglets[:5]
-onglet_pharmacie = _onglets[5] if MULTI else None
+onglet_creer, onglet_hist, onglet_page, onglet_fidelite, onglet_calipromo, onglet_caliproduit = _onglets[:6]
+onglet_pharmacie = _onglets[6] if MULTI else None
 
 recherche_produit = components.declare_component(
     "recherche_produit", path=str(Path(__file__).parent / "composant_recherche"))
@@ -2580,8 +2580,17 @@ else:
 # ----------------------------------------------------------------------------
 # Onglet « Cali Promo écran » : visuel du groupement Calipharma pour les écrans (voir onglet_calipromo.py)
 # ----------------------------------------------------------------------------
-with onglet_calipromo:
-    onglet_calipromo_module.afficher()
+# Deux onglets (écran, produit seul) qui partagent les mêmes champs : seul l'onglet ouvert est dessiné.
+if ONGLETS_PILOTABLES:
+    for _onglet_cali, _format_cali in ((onglet_calipromo, "ecran"), (onglet_caliproduit, "produit")):
+        if _onglet_cali.open:
+            with _onglet_cali:
+                onglet_calipromo_module.afficher(_format_cali)
+else:  # ancienne version de Streamlit : tous les onglets sont dessinés à chaque fois
+    with onglet_calipromo:
+        onglet_calipromo_module.afficher("ecran")
+    with onglet_caliproduit:
+        st.info("Cet onglet demande une version plus récente de Streamlit.")
 
 
 # ----------------------------------------------------------------------------

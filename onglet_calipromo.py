@@ -51,22 +51,37 @@ def _uid() -> str:
     return secrets.token_hex(4)
 
 
-def _etat_vide() -> dict:
-    return {"format": cpm.FORMAT_ECRAN, "debut": None, "fin": None, "titre": cpm.TITRE_DEFAUT, "mref": cpm.MENTION_PRIX_BARRE,
+def _fichier_brouillon(format_):
+    return _dossier() / ("brouillon_produit.json" if format_ == cpm.FORMAT_PRODUIT else "brouillon.json")
+
+
+def _etat_vide(format_=cpm.FORMAT_ECRAN) -> dict:
+    return {"format": format_, "debut": None, "fin": None, "titre": cpm.TITRE_DEFAUT, "mref": cpm.MENTION_PRIX_BARRE,
             "produits": [dict(cpm.produit_vide(), uid=_uid())]}
 
 
-def _charger():
-    """Brouillon de la pharmacie connectée (ou visuel vide). Les photos sont lues à la demande (voir _photo_traitee)."""
-    f = _dossier() / "brouillon.json"
+def _charger(format_):
+    """Brouillon de la pharmacie connectée pour ce format (ou visuel vide). Les photos sont lues à la demande (voir
+    _photo_traitee)."""
+    f = _fichier_brouillon(format_)
     try:
         e = json.loads(f.read_text(encoding="utf-8"))
+        e["format"] = format_
+        if format_ == cpm.FORMAT_PRODUIT:
+            e["produits"] = e.get("produits", [])[:1]
         e["produits"] = [dict(cpm.produit_vide(), **p) for p in e.get("produits", [])][:cpm.MAX_PRODUITS]
         for p in e["produits"]:
             p.setdefault("uid", _uid())
         return e
     except Exception:
-        return _etat_vide()
+        e = _etat_vide(format_)
+        if format_ == cpm.FORMAT_PRODUIT:  # premier visuel produit seul : mêmes dates et titre que l'écran en cours
+            try:
+                ecran = json.loads(_fichier_brouillon(cpm.FORMAT_ECRAN).read_text(encoding="utf-8"))
+                e.update({k: ecran[k] for k in ("debut", "fin", "titre", "mref") if k in ecran})
+            except Exception:
+                pass
+        return e
 
 
 def _signature(e) -> str:
@@ -79,11 +94,11 @@ def _enregistrer_brouillon():
     if ss.get("cp_sig") == sig:
         return
     ss.cp_sig = sig
-    f = _dossier() / "brouillon.json"
+    f = _fichier_brouillon(ss.cp.get("format"))
     tmp = f.with_suffix(".tmp")
     tmp.write_text(json.dumps(ss.cp, ensure_ascii=False), encoding="utf-8")
     tmp.replace(f)
-    sauvegarde.planifier(SOUS_DOSSIER + "brouillon.json")
+    sauvegarde.planifier(SOUS_DOSSIER + f.name)
 
 
 def _fichier_photo(uid):
@@ -202,15 +217,24 @@ def _photo_traitee(p):
 
 
 # --------------------------------------------------------------------------- état de la session
-def _initialiser():
+def _initialiser(format_):
+    """Visuel en cours de ce format (un brouillon par format : l'écran et le produit seul sont deux onglets)."""
     if "cp" not in ss or ss.get("cp_pharmacie") != pharmacie.contexte().id:
-        ss.cp = _charger()
+        ss.cp_etats = {}
         ss.cp_pharmacie = pharmacie.contexte().id
         ss.cp_versions, ss.cp_traitees, ss.cp_props, ss.cp_cles = {}, {}, {}, {}
-        ss.cp_sig = _signature(ss.cp)
         ss.cp_import_n = 0
         ss.cp_chercher = None
         ss.cp_msg = ""
+        ss.cp_format_actif = None
+    if ss.get("cp_format_actif") != format_:
+        if ss.get("cp_format_actif") and "cp" in ss:
+            ss.cp_etats[ss.cp_format_actif] = ss.cp
+        ss.cp = ss.cp_etats.get(format_) or _charger(format_)
+        ss.cp_format_actif = format_
+        ss.cp_sig = _signature(ss.cp)
+        ss.cp_actif, ss.cp_hist, ss.cp_redo, ss.cp_cadres = None, [], [], {}
+        ss.pop("cp_rendu", None)
         _oublier_widgets()
     for cle, defaut in (("cp_actif", None), ("cp_hist", []), ("cp_redo", []), ("cp_ev_traites", []), ("cp_cadres", {})):
         if cle not in ss:
@@ -265,10 +289,11 @@ def _charger_exemple():
     for p in ss.cp["produits"]:
         _poser_photo(p["uid"], None)
     ex = cpm.EXEMPLE
-    ss.cp = {"format": ss.cp.get("format", cpm.FORMAT_ECRAN), "debut": ex["debut"].isoformat(), "fin": ex["fin"].isoformat(), "titre": ex["titre"],
-             "mref": ex["mref"], "produits": []}
+    format_ = ss.cp.get("format", cpm.FORMAT_ECRAN)
+    ss.cp = {"format": format_, "debut": ex["debut"].isoformat(), "fin": ex["fin"].isoformat(), "titre": ex["titre"],
+             "mref": ex["mref"], "produits": [], "ajust": ss.cp.get("ajust", {})}
     ss.cp_props = {}
-    for e in ex["produits"]:
+    for e in ex["produits"][:1] if format_ == cpm.FORMAT_PRODUIT else ex["produits"]:
         p = dict(cpm.produit_vide(), **{k: v for k, v in e.items() if k != "photo"}, uid=_uid())
         ss.cp["produits"].append(p)
         _poser_photo(p["uid"], cpm.photo_exemple(e["photo"]))
@@ -278,8 +303,8 @@ def _charger_exemple():
 def _tout_effacer():
     for p in ss.cp["produits"]:
         _poser_photo(p["uid"], None)
-    garde = {k: ss.cp.get(k) for k in ("format", "debut", "fin")}
-    ss.cp = dict(_etat_vide(), **garde)
+    garde = {k: ss.cp.get(k) for k in ("format", "debut", "fin", "ajust")}
+    ss.cp = dict(_etat_vide(ss.cp.get("format", cpm.FORMAT_ECRAN)), **garde)
     ss.cp_props = {}
     _oublier_widgets()
 
@@ -367,12 +392,18 @@ def _texte(p, champ, libelle, colonne=st, **options):
 def _carte_produit(i, p, n):
     uid = p["uid"]
     with st.container(border=True):
-        t, b1, b2, b3 = st.columns([6, 1, 1, 1], vertical_alignment="center")
-        t.markdown(f"**Produit {i + 1}**" + (f" · {p['nom']}" if p.get("nom") else ""))
-        b1.button("↑", key=f"cp_haut_{uid}", on_click=_deplacer, args=(i, -1), disabled=i == 0,
-                  help="Monter", use_container_width=True)
-        b2.button("↓", key=f"cp_bas_{uid}", on_click=_deplacer, args=(i, 1), disabled=i == n - 1,
-                  help="Descendre", use_container_width=True)
+        if ss.cp.get("format") == cpm.FORMAT_PRODUIT:
+            t, b3 = st.columns([8, 1], vertical_alignment="center")
+            t.markdown("**Produit**" + (f" · {p['nom']}" if p.get("nom") else ""))
+            b1 = b2 = None
+        else:
+            t, b1, b2, b3 = st.columns([6, 1, 1, 1], vertical_alignment="center")
+            t.markdown(f"**Produit {i + 1}**" + (f" · {p['nom']}" if p.get("nom") else ""))
+        if b1 is not None:
+            b1.button("↑", key=f"cp_haut_{uid}", on_click=_deplacer, args=(i, -1), disabled=i == 0,
+                      help="Monter", use_container_width=True)
+            b2.button("↓", key=f"cp_bas_{uid}", on_click=_deplacer, args=(i, 1), disabled=i == n - 1,
+                      help="Descendre", use_container_width=True)
         b3.button("✕", key=f"cp_sup_{uid}", on_click=_supprimer, args=(uid,), help="Retirer ce produit",
                   use_container_width=True)
 
@@ -555,21 +586,21 @@ def _data_url(img) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(tampon.getvalue()).decode("ascii")
 
 
-def afficher():
-    _initialiser()
+def afficher(format_=cpm.FORMAT_ECRAN):
+    """Onglet du format donné : écran (1 à 6 produits) ou produit seul."""
+    _initialiser(format_)
     cp = ss.cp
     if ss.cp_msg:
         st.toast(ss.cp_msg)
         ss.cp_msg = ""
     gauche, droite = st.columns([3, 2], gap="large")
     with gauche:
-        st.caption("Visuels CALI PROMO du groupement Calipharma : format écran (800 × 1500 mm, 1 à 6 produits) ou "
-                   "produit seul (rayon et réseaux sociaux). La trame, le cadre et le logo sont fixes ; la photo se "
-                   "trouve à partir du code CIP. Le visuel en cours est gardé d'une visite à l'autre.")
-        _amorcer("cpw_format", cp.get("format", cpm.FORMAT_ECRAN))
-        cp["format"] = st.radio("Format", list(cpm.FORMATS), format_func=cpm.FORMATS.get, key="cpw_format",
-                                horizontal=True)
-        seul = cp["format"] == cpm.FORMAT_PRODUIT
+        seul = format_ == cpm.FORMAT_PRODUIT
+        st.caption(("Visuel CALI PROMO « produit seul » (1080 × 1350, rayon et réseaux sociaux)" if seul else
+                    "Visuel CALI PROMO pour les écrans (800 × 1500 mm, 1 à 6 produits)")
+                   + " du groupement Calipharma. La trame, le cadre et le logo sont fixes ; la photo se trouve à partir "
+                     "du code CIP ; chaque élément se déplace et se redimensionne sur l'aperçu. Le visuel en cours est "
+                     "gardé d'une visite à l'autre.")
         with st.container(border=True):
             habillage.titre_etape(1, "Opération", fait=bool(cp.get("debut") and cp.get("fin")))
             d1, d2 = st.columns(2)
@@ -593,16 +624,16 @@ def afficher():
         n = len(cp["produits"])
         if seul:
             habillage.titre_etape(2, "Produit", fait=bool(cp["produits"][0].get("nom")))
-            if n > 1:
-                st.caption(f"Visuel « produit seul » : un seul produit, le premier de la liste (la flèche ↓ passe au "
-                           f"suivant). Les {n} produits restent gardés pour le format écran.")
         else:
             habillage.titre_etape(2, f"Produits ({n} sur {cpm.MAX_PRODUITS})", fait=bool(cp["produits"]))
         for i, p in enumerate(list(cp["produits"])[:1] if seul else list(cp["produits"])):
             _carte_produit(i, p, n)
-        r1, r2, r3 = st.columns(3)
-        r1.button("Ajouter un produit", icon=":material/add:", on_click=_ajouter, type="primary",
-                  disabled=n >= cpm.MAX_PRODUITS or seul, use_container_width=True)
+        if seul:
+            r2, r3 = st.columns(2)
+        else:
+            r1, r2, r3 = st.columns(3)
+            r1.button("Ajouter un produit", icon=":material/add:", on_click=_ajouter, type="primary",
+                      disabled=n >= cpm.MAX_PRODUITS, use_container_width=True)
         r2.button("Charger l'exemple de novembre", on_click=_charger_exemple, use_container_width=True)
         r3.button("Tout effacer", on_click=_tout_effacer, use_container_width=True,
                   help="Retirer tous les produits (les dates sont gardées)")
@@ -617,8 +648,6 @@ def afficher():
                      "titre": cp.get("titre", ""), "mref": cp.get("mref", "")}
         produits = cp["produits"]
         photos = [_photo_traitee(p) for p in produits]
-        format_ = cp.get("format", cpm.FORMAT_ECRAN)
-        seul = format_ == cpm.FORMAT_PRODUIT
 
         def dessiner(ajust=None, cadres=None):
             ajust = _ajust() if ajust is None else ajust
