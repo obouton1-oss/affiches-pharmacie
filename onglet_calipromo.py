@@ -9,7 +9,10 @@ il est alors simplement recréé depuis cp.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
+import os
 import json
 import secrets
 from datetime import date
@@ -21,6 +24,7 @@ import calipromo as cpm
 import catalogue
 import habillage
 import images_produits as ip
+import nettoyage
 import pharmacie
 import sauvegarde
 
@@ -86,6 +90,7 @@ def _poser_photo(uid, img: Image.Image | None):
     la session ne garde que la version prête à poser (voir _photo_traitee)."""
     ss.cp_versions[uid] = ss.cp_versions.get(uid, 0) + 1
     ss.cp_traitees.pop(uid, None)
+    ss.cp_cles.pop(uid, None)
     f = _fichier_photo(uid)
     if img is None:
         f.unlink(missing_ok=True)
@@ -97,23 +102,75 @@ def _poser_photo(uid, img: Image.Image | None):
     sauvegarde.planifier(SOUS_DOSSIER + f.name)
 
 
+def _pour_navigateur(img) -> str:
+    """Image réduite (640 px) en data URL JPEG, pour le détourage par IA dans le navigateur (voir app.py)."""
+    petite = img.convert("RGB").copy()
+    petite.thumbnail((640, 640), Image.LANCZOS)
+    tampon = io.BytesIO()
+    petite.save(tampon, format="JPEG", quality=88)
+    return "data:image/jpeg;base64," + base64.b64encode(tampon.getvalue()).decode("ascii")
+
+
+def _ia_possible() -> bool:
+    return os.environ.get("AFFICHES_DETOURAGE_SERVEUR", "") != "1" and not ss.get("nav_ko", False)
+
+
+def _adoucir(rgba):
+    """Contour du détourage par IA adouci d'un pixel (le masque est net, en escalier sur le fond rouge), puis recadré."""
+    from PIL import ImageFilter
+    rgba = rgba.convert("RGBA")
+    alpha = rgba.getchannel("A").filter(ImageFilter.GaussianBlur(max(0.8, max(rgba.size) / 1200)))
+    rgba.putalpha(alpha)
+    return cpm.recadrer(rgba)
+
+
 def _photo_traitee(p):
-    """Photo prête à poser sur le visuel : détourée (fond blanc retiré) ou simplement recadrée."""
+    """Photo prête à poser sur le visuel. Fond retiré par le même détourage par IA que l'onglet « Créer une affiche »
+    (calculé dans le navigateur : le masque arrive au passage suivant ; en attendant, retrait du fond blanc relié aux
+    bords), ou simplement recadrée si la case est décochée."""
     uid = p["uid"]
-    cle = (ss.cp_versions.get(uid, 0), bool(p.get("detour")))
+    version = ss.cp_versions.get(uid, 0)
+    f = _fichier_photo(uid)
+    info = ss.cp_cles.get(uid)
+    if p.get("detour") and f.exists() and (not info or info[0] != version):
+        try:
+            with Image.open(f) as brute:
+                brute = brute.convert("RGBA")
+                fond_blanc = Image.new("RGB", brute.size, "white")
+                fond_blanc.paste(brute, mask=brute.getchannel("A"))
+                info = (version, nettoyage.cle_image(fond_blanc), _pour_navigateur(fond_blanc))
+        except Exception:
+            info = (version, None, None)
+        ss.cp_cles[uid] = info
+    masque = None
+    if p.get("detour") and info and info[1]:
+        masque = ss.get("masques_nav", {}).get(info[1])
+        if masque is None and _ia_possible() and "a_detourer" in ss:
+            ss.a_detourer[info[1]] = info[2]  # envoyé au navigateur à la fin de ce passage (voir app.py)
+    cle = (version, bool(p.get("detour")), masque is not None)
     memo = ss.cp_traitees.get(uid)
     if memo and memo[0] == cle:
         return memo[1]
     img = None
-    f = _fichier_photo(uid)
     if f.exists():
         try:
             with Image.open(f) as brute:
                 brute = brute.convert("RGBA")
-                try:
-                    img = cpm.detourer(brute) if p.get("detour") else cpm.recadrer(brute)
-                except Exception:
+                if not p.get("detour"):
                     img = cpm.recadrer(brute)
+                else:
+                    fond_blanc = Image.new("RGB", brute.size, "white")
+                    fond_blanc.paste(brute, mask=brute.getchannel("A"))
+                    rgba = None
+                    if masque is not None:
+                        rgba = nettoyage.rgba_depuis_masque(fond_blanc, Image.open(io.BytesIO(masque)))
+                    elif not _ia_possible() and nettoyage.rembg_disponible():
+                        with nettoyage.VERROU_CALCUL:  # navigateur incapable : même modèle, sur le serveur
+                            try:
+                                rgba = nettoyage._detourage_ia(fond_blanc)
+                            finally:
+                                nettoyage._liberer_session()
+                    img = _adoucir(rgba) if rgba is not None else cpm.detourer(brute)
         except Exception:
             img = None
     ss.cp_traitees[uid] = (cle, img)
@@ -125,7 +182,7 @@ def _initialiser():
     if "cp" not in ss or ss.get("cp_pharmacie") != pharmacie.contexte().id:
         ss.cp = _charger()
         ss.cp_pharmacie = pharmacie.contexte().id
-        ss.cp_versions, ss.cp_traitees, ss.cp_props = {}, {}, {}
+        ss.cp_versions, ss.cp_traitees, ss.cp_props, ss.cp_cles = {}, {}, {}, {}
         ss.cp_sig = _signature(ss.cp)
         ss.cp_import_n = 0
         ss.cp_chercher = None
@@ -321,7 +378,11 @@ def _carte_produit(i, p, n):
                 st.rerun()
             cle = _cle(uid, "detour")
             _amorcer(cle, bool(p.get("detour", True)))
-            p["detour"] = st.checkbox("Retirer le fond blanc de la photo", key=cle)
+            p["detour"] = st.checkbox("Retirer le fond (détourage automatique)", key=cle)
+            info = ss.cp_cles.get(uid)
+            if (p["detour"] and photo is not None and info and info[1] and _ia_possible()
+                    and info[1] not in ss.get("masques_nav", {})):
+                st.caption("Détourage en cours sur votre ordinateur…")
         props = ss.cp_props.get(uid)
         if props:
             with st.expander(f"Autres photos proposées ({len(props)})"):
