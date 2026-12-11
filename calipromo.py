@@ -232,29 +232,68 @@ def _pastille(img, cx, cy, r, p):
 
 
 # --------------------------------------------------------------------------- photos
-def detourer(img: Image.Image) -> Image.Image:
-    """Retire le fond blanc relié aux bords de la photo, adoucit le contour et recadre au plus juste."""
+def masque_fond_uni(img: Image.Image):
+    """Masque (0/1, numpy) de l'objet posé sur un fond uni (blanc le plus souvent) relié aux bords, ou None si le fond
+    n'est pas uni. Tolérance serrée, réglée sur le bruit du fond : une boîte blanche (gris 245) sur fond blanc (255)
+    reste entière. Miettes retirées, trous bouchés ; un objet presque convexe (boîte, flacon, tube) prend le contour
+    de son enveloppe convexe (bords droits, sans dentelure d'ombre)."""
     import cv2
-    rgba = img.convert("RGBA")
-    rgba.thumbnail((1400, 1400))
-    a = np.array(rgba)
+    a = np.array(img.convert("RGBA"))
     rgb = a[..., :3].astype(np.int16)
-    mn, mx = rgb.min(axis=2), rgb.max(axis=2)
-    fond = (a[..., 3] > 0) & (mn > 232) & (mx - mn < 22)
+    h, w = rgb.shape[:2]
+    bord = np.concatenate([rgb[0], rgb[-1], rgb[:, 0], rgb[:, -1]])
+    vis = np.concatenate([a[0, :, 3], a[-1, :, 3], a[:, 0, 3], a[:, -1, 3]]) > 0
+    if vis.mean() < 0.5:
+        return None  # photo déjà détourée (bords transparents) : rien à retirer ici
+    bord = bord[vis]
+    ref = np.median(bord, axis=0)
+    ecart = np.abs(bord - ref).max(axis=1)
+    if (ecart <= 12).mean() < 0.85:
+        return None  # fond non uni : laisser l'IA
+    tol = int(min(8, max(3, np.percentile(ecart[ecart <= 12], 95) + 2)))
+    fond = (np.abs(rgb - ref).max(axis=2) <= tol) | (a[..., 3] == 0)
     n, lab = cv2.connectedComponents(fond.astype(np.uint8), connectivity=4)
     bords = np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))
-    bords = bords[bords > 0]
-    transparent = np.isin(lab, bords)
-    a[..., 3][transparent] = 0
-    vide = a[..., 3] == 0
-    voisin = np.zeros_like(vide)
-    voisin[1:] |= vide[:-1]
-    voisin[:-1] |= vide[1:]
-    voisin[:, 1:] |= vide[:, :-1]
-    voisin[:, :-1] |= vide[:, 1:]
-    lisiere = voisin & ~vide & (mn > 200)
-    a[..., 3][lisiere] = np.round(255 * np.maximum(0.15, (255 - mn[lisiere]) / 55)).clip(0, 255).astype(np.uint8)
+    objet = (~np.isin(lab, bords[bords > 0])).astype(np.uint8)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(objet, connectivity=8)
+    if n > 1:
+        aires = st[1:, cv2.CC_STAT_AREA]
+        garder = np.zeros(n, bool)
+        garder[1:] = aires >= max(50, aires.max() * 0.01)
+        objet = garder[lab].astype(np.uint8)
+    k = max(3, int(max(h, w) * 0.008)) | 1
+    noyau = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    objet = cv2.morphologyEx(objet, cv2.MORPH_CLOSE, noyau)
+    objet = cv2.morphologyEx(objet, cv2.MORPH_OPEN, noyau)
+    contours, _ = cv2.findContours(objet, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    objet = np.zeros_like(objet)
+    cv2.drawContours(objet, contours, -1, 1, thickness=cv2.FILLED)
+    if len(contours) == 1:
+        env = cv2.convexHull(contours[0])
+        if objet.sum() / max(1.0, cv2.contourArea(env)) > 0.93:
+            objet = np.zeros_like(objet)
+            cv2.fillPoly(objet, [env], 1)
+    if not 0.03 < objet.mean() < 0.97:
+        return None
+    return objet
+
+
+def appliquer_masque(img: Image.Image, objet) -> Image.Image:
+    """Découpe l'image selon le masque (0/1), contour adouci d'un pixel, puis recadre."""
+    import cv2
+    a = np.array(img.convert("RGBA"))
+    alpha = cv2.GaussianBlur((objet * 255).astype(np.uint8), (0, 0), max(0.7, max(a.shape[:2]) / 1500))
+    a[..., 3] = np.minimum(a[..., 3], alpha)
     return recadrer(Image.fromarray(a, "RGBA"))
+
+
+def detourer(img: Image.Image) -> Image.Image:
+    """Retire le fond uni relié aux bords de la photo (voir masque_fond_uni) et recadre au plus juste ; photo
+    simplement recadrée si le fond n'est pas uni."""
+    rgba = img.convert("RGBA")
+    rgba.thumbnail((1400, 1400))
+    objet = masque_fond_uni(rgba)
+    return appliquer_masque(rgba, objet) if objet is not None else recadrer(rgba)
 
 
 def recadrer(img: Image.Image) -> Image.Image:

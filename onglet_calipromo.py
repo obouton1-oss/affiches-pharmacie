@@ -124,6 +124,36 @@ def _adoucir(rgba):
     return cpm.recadrer(rgba)
 
 
+def _detourer(brute, masque):
+    """Retrait du fond : on compare le détourage par IA (masque du navigateur, ou du serveur si le navigateur ne peut
+    pas) au retrait du fond uni. L'IA est gardée si elle retrouve tout l'objet (elle enlève mieux les ombres) ;
+    sinon (boîte blanche sur fond blanc, que l'IA découpe en morceaux) on garde le retrait du fond uni."""
+    import numpy as np
+    petite = brute.copy()
+    petite.thumbnail((1400, 1400))
+    objet = cpm.masque_fond_uni(petite)
+    fond_blanc = Image.new("RGB", brute.size, "white")
+    fond_blanc.paste(brute, mask=brute.getchannel("A"))
+    rgba = None
+    if masque is not None:
+        rgba = nettoyage.rgba_depuis_masque(fond_blanc, Image.open(io.BytesIO(masque)))
+    elif objet is None and not _ia_possible() and nettoyage.rembg_disponible():
+        with nettoyage.VERROU_CALCUL:  # navigateur incapable et fond non uni : même modèle, sur le serveur
+            try:
+                rgba = nettoyage._detourage_ia(fond_blanc)
+            finally:
+                nettoyage._liberer_session()
+    if rgba is not None and objet is not None:
+        ia = np.array(rgba.getchannel("A").resize(petite.size)) > 127
+        if (ia & (objet > 0)).sum() < 0.9 * max(1, int(objet.sum())):
+            rgba = None  # l'IA a perdu une partie de l'objet
+    if rgba is not None:
+        return _adoucir(rgba)
+    if objet is not None:
+        return cpm.appliquer_masque(petite, objet)
+    return cpm.recadrer(brute)
+
+
 def _photo_traitee(p):
     """Photo prête à poser sur le visuel. Fond retiré par le même détourage par IA que l'onglet « Créer une affiche »
     (calculé dans le navigateur : le masque arrive au passage suivant ; en attendant, retrait du fond blanc relié aux
@@ -159,18 +189,7 @@ def _photo_traitee(p):
                 if not p.get("detour"):
                     img = cpm.recadrer(brute)
                 else:
-                    fond_blanc = Image.new("RGB", brute.size, "white")
-                    fond_blanc.paste(brute, mask=brute.getchannel("A"))
-                    rgba = None
-                    if masque is not None:
-                        rgba = nettoyage.rgba_depuis_masque(fond_blanc, Image.open(io.BytesIO(masque)))
-                    elif not _ia_possible() and nettoyage.rembg_disponible():
-                        with nettoyage.VERROU_CALCUL:  # navigateur incapable : même modèle, sur le serveur
-                            try:
-                                rgba = nettoyage._detourage_ia(fond_blanc)
-                            finally:
-                                nettoyage._liberer_session()
-                    img = _adoucir(rgba) if rgba is not None else cpm.detourer(brute)
+                    img = _detourer(brute, masque)
         except Exception:
             img = None
     ss.cp_traitees[uid] = (cle, img)
